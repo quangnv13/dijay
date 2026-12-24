@@ -883,6 +883,51 @@ def test_cli_serve_help_and_browser_suppression(
     assert opened_urls == []
 
 
+def test_cli_serve_default_port_and_free_port() -> None:
+    import socket
+    import subprocess
+    import sys
+
+    from dijay.cli import DEFAULT_SERVE_PORT, _find_pids_on_port, _free_port
+
+    assert DEFAULT_SERVE_PORT == 8311
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import socket, time; "
+                "s = socket.socket(); "
+                "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+                f"s.bind(('127.0.0.1', {port})); "
+                "s.listen(1); "
+                "print('READY', flush=True); "
+                "time.sleep(30)"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "READY"
+        assert holder.pid in _find_pids_on_port(port)
+
+        killed = _free_port(port, timeout_s=3.0)
+        assert holder.pid in killed
+        holder.wait(timeout=3.0)
+        assert _find_pids_on_port(port) == []
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=2.0)
+
+
 # ---------------------------------------------------------------------------
 # 9. Jobs (enhance / analyze / tracks) & Plan Generate / Reorder / R3 Report
 # ---------------------------------------------------------------------------

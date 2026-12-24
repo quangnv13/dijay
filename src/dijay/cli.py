@@ -858,10 +858,81 @@ def import_archive_cmd(
     )
 
 
+DEFAULT_SERVE_PORT = 8311
+
+
+def _find_pids_on_port(port: int) -> list[int]:
+    """Return unique PIDs listening on TCP `port`, excluding the current process."""
+    import os
+    import re
+    import shutil
+    import subprocess
+
+    my_pid = os.getpid()
+    pids: set[int] = set()
+
+    if shutil.which("lsof"):
+        proc = subprocess.run(
+            ["lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.isdigit():
+                pids.add(int(line))
+    elif shutil.which("ss"):
+        proc = subprocess.run(
+            ["ss", "-ltnp", f"( sport = :{port} )"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for match in re.finditer(r"pid=(\d+)", proc.stdout):
+            pids.add(int(match.group(1)))
+
+    pids.discard(my_pid)
+    return sorted(pids)
+
+
+def _free_port(port: int, timeout_s: float = 3.0) -> list[int]:
+    """Kill any processes currently listening on TCP `port`. Returns killed PIDs."""
+    import os
+    import signal
+    import time
+
+    pids = _find_pids_on_port(port)
+    if not pids:
+        return []
+
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        remaining = _find_pids_on_port(port)
+        if not remaining:
+            return pids
+        time.sleep(0.1)
+
+    for pid in _find_pids_on_port(port):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    time.sleep(0.2)
+    return pids
+
+
 @app.command("serve")
 def serve(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host."),
-    port: int = typer.Option(8000, "--port", help="Bind port."),
+    port: int = typer.Option(DEFAULT_SERVE_PORT, "--port", help="Bind port."),
     open_browser: bool = typer.Option(
         True, "--open-browser/--no-open-browser", help="Open Web Studio UI."
     ),
@@ -873,6 +944,14 @@ def serve(
     import os
     import uvicorn
     from dijay.api.server import create_app
+
+    killed_pids = _free_port(port)
+    if killed_pids:
+        pid_list = ", ".join(str(p) for p in killed_pids)
+        typer.secho(
+            f"Port {port} was in use; killed existing process(es): {pid_list}",
+            fg=typer.colors.YELLOW,
+        )
 
     env_open = os.environ.get("DIJAY_OPEN_BROWSER", "1").strip().lower() not in {
         "0",

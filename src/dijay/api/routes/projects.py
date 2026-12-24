@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from dijay.api.deps import get_api_settings, resolve_project, validate_safe_segment
+from dijay.api.jobs import JobManager
 from dijay.api.routes.export import _export_status_payload
 from dijay.archive import (
     ArchiveConflictError,
@@ -30,6 +31,7 @@ from dijay.archive import (
     ArchiveMode,
     estimate_archive_sizes,
     export_project_archive,
+    format_bytes,
     import_project_archive,
 )
 from dijay.config import ProjectPaths
@@ -181,6 +183,97 @@ def _build_archive_export_response(
 
     return FileResponse(
         path=tmp_zip,
+        media_type="application/zip",
+        filename=download_name,
+        background=BackgroundTask(_cleanup_temp_dir, tmp_dir),
+    )
+
+
+@router.post("/{project_name}/archive/export/jobs", status_code=status.HTTP_202_ACCEPTED)
+def start_archive_export_job(
+    request: Request,
+    project_name: str,
+    mode: ArchiveMode = Query(default="lite"),
+) -> dict[str, Any]:
+    """Start a background job to build `<slug>_<mode>.dijay.zip` with live WS progress."""
+    _cfg, paths, state = resolve_project(request, project_name)
+    slug = state.project_name
+    download_name = f"{slug}_{mode}.dijay.zip"
+    job_manager: JobManager = request.app.state.job_manager
+
+    def _run_export(emit_progress) -> dict[str, Any]:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dijay_export_job_"))
+        tmp_zip = tmp_dir / download_name
+        try:
+            emit_progress(0.0, "preparing", f"Preparing {slug} ({mode})...")
+
+            def _on_progress(
+                done_files: int,
+                total_files: int,
+                done_bytes: int,
+                total_bytes: int,
+                cur_rel: str,
+            ) -> None:
+                if total_bytes > 0:
+                    pct = min(99.0, (done_bytes / total_bytes) * 100.0)
+                elif total_files > 0:
+                    pct = min(99.0, (done_files / total_files) * 100.0)
+                else:
+                    pct = 99.0
+                msg = (
+                    f"{done_files}/{total_files} files • "
+                    f"{format_bytes(done_bytes)} / {format_bytes(total_bytes)} • {cur_rel}"
+                )
+                emit_progress(round(pct, 1), "archiving", msg)
+
+            manifest = export_project_archive(
+                paths.root,
+                tmp_zip,
+                mode=mode,
+                project_name=slug,
+                progress_callback=_on_progress,
+            )
+            archive_size = tmp_zip.stat().st_size if tmp_zip.exists() else manifest.total_bytes
+        except Exception:
+            _cleanup_temp_dir(tmp_dir)
+            raise
+
+        return {
+            "tmp_dir": str(tmp_dir),
+            "zip_path": str(tmp_zip),
+            "download_name": download_name,
+            "mode": mode,
+            "file_count": manifest.file_count,
+            "archive_bytes": archive_size,
+        }
+
+    job = job_manager.submit(slug, "export", _run_export)
+    return job.to_summary()
+
+
+@router.get("/{project_name}/archive/export/jobs/{job_id}/download")
+def download_archive_export_job(
+    request: Request,
+    project_name: str,
+    job_id: str,
+) -> FileResponse:
+    """Download a completed archive export job immediately without waiting to zip."""
+    _cfg, _paths, state = resolve_project(request, project_name)
+    job_manager: JobManager = request.app.state.job_manager
+    job = job_manager.get(job_id)
+    if job is None or job.project_name != state.project_name:
+        raise HTTPException(status_code=404, detail="Export job not found")
+    if job.status != "completed" or not isinstance(job.result, dict):
+        raise HTTPException(status_code=409, detail="Export archive is not ready yet")
+
+    zip_path = Path(str(job.result.get("zip_path", "")))
+    tmp_dir = Path(str(job.result.get("tmp_dir", "")))
+    download_name = str(job.result.get("download_name") or f"{state.project_name}.dijay.zip")
+    if not zip_path.is_file():
+        raise HTTPException(status_code=404, detail="Export archive expired or already downloaded")
+
+    return FileResponse(
+        path=zip_path,
         media_type="application/zip",
         filename=download_name,
         background=BackgroundTask(_cleanup_temp_dir, tmp_dir),

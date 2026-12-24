@@ -73,21 +73,85 @@ export function estimateProjectArchive(projectName: string): Promise<ArchiveEsti
 }
 
 export function getProjectExportArchiveUrl(projectName: string, mode: ArchiveMode): string {
-  return `/api/projects/${encodeURIComponent(projectName)}/export?mode=${encodeURIComponent(mode)}`;
+  return `/api/projects/${encodeURIComponent(projectName)}/archive/export?mode=${encodeURIComponent(mode)}`;
+}
+
+export function startProjectExportJob(projectName: string, mode: ArchiveMode): Promise<JobSummary> {
+  return requestJson(
+    `/api/projects/${encodeURIComponent(projectName)}/archive/export/jobs?mode=${encodeURIComponent(mode)}`,
+    { method: 'POST' },
+  );
+}
+
+export function getProjectExportJobDownloadUrl(projectName: string, jobId: string): string {
+  return `/api/projects/${encodeURIComponent(projectName)}/archive/export/jobs/${encodeURIComponent(jobId)}/download`;
+}
+
+export function deleteProject(projectName: string): Promise<{ deleted: boolean; project_name: string }> {
+  return requestJson(`/api/projects/${encodeURIComponent(projectName)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function importProjectArchive(
   file: File,
-  opts?: { projectName?: string; overwrite?: boolean; autoRename?: boolean },
+  opts?: {
+    projectName?: string;
+    overwrite?: boolean;
+    autoRename?: boolean;
+    onProgress?: (info: { phase: 'uploading' | 'extracting'; loaded: number; total: number; pct: number }) => void;
+  },
 ): Promise<ArchiveImportResponse> {
   const fd = new FormData();
   fd.append('file', file);
   if (opts?.projectName?.trim()) fd.append('project_name', opts.projectName.trim());
   fd.append('overwrite', String(Boolean(opts?.overwrite)));
   fd.append('auto_rename', String(Boolean(opts?.autoRename)));
-  return requestJson('/api/projects/import', {
-    method: 'POST',
-    body: fd,
+
+  if (!opts?.onProgress) {
+    return requestJson('/api/projects/import', {
+      method: 'POST',
+      body: fd,
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/projects/import');
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+        opts.onProgress?.({ phase: 'uploading', loaded: ev.loaded, total: ev.total, pct });
+      }
+    };
+
+    xhr.upload.onload = () => {
+      opts.onProgress?.({ phase: 'extracting', loaded: file.size, total: file.size, pct: 99 });
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as ArchiveImportResponse);
+        } catch {
+          reject(new Error('Invalid server response'));
+        }
+        return;
+      }
+      let detail = `${xhr.status} ${xhr.statusText}`;
+      try {
+        const data = JSON.parse(xhr.responseText) as { detail?: unknown };
+        if (typeof data.detail === 'string') detail = data.detail;
+        else if (data.detail) detail = JSON.stringify(data.detail);
+      } catch {
+        if (xhr.responseText) detail = xhr.responseText;
+      }
+      reject(new Error(detail));
+    };
+
+    xhr.onerror = () => reject(new Error('Network error during archive upload'));
+    xhr.send(fd);
   });
 }
 

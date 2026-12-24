@@ -36,7 +36,7 @@ Clone git@github.com:quangnv13/dijay.git into a local folder and set up the enti
 1. Check and install any missing system prerequisites (uv, ffmpeg, ffprobe, rubberband, Node.js/npm).
 2. Run `uv sync` and build the Web Studio frontend (`cd web && npm install && npm run build`).
 3. Register `dijay-mcp.json` (pointing to the cloned repo and `./projects`) and follow AGENTS.md.
-4. Start the Web Studio (`uv run dijay serve --host 127.0.0.1 --port 8000`) and guide me step-by-step to build my first nonstop DJ set!
+4. Start the Web Studio (`uv run dijay serve --host 127.0.0.1 --port 8311`) and guide me step-by-step to build my first nonstop DJ set!
 ```
 
 Once running, simply talk to your agent in plain English or Vietnamese:
@@ -159,7 +159,7 @@ uv sync
 cd web && npm install && npm run build && cd ..
 
 # Launch the bilingual Web Studio UI
-uv run dijay serve --host 127.0.0.1 --port 8000
+uv run dijay serve --host 127.0.0.1 --port 8311
 
 # Or run the pipeline via CLI
 uv run dijay init my_set

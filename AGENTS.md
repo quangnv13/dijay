@@ -26,20 +26,21 @@
 
 When the user asks to launch the UI (e.g., *"open dijay"*, *"start web studio"*, *"mở dijay"*, *"chạy giao diện"*), run from the repository root (`<repo_dir>`):
 
-1. **Check whether port `8000` is already listening** (avoid duplicate servers):
+1. **Check whether port `8311` is already listening** (avoid duplicate servers):
    ```bash
-   ss -ltn '( sport = :8000 )' | grep -q ':8000' && echo "RUNNING" || echo "STOPPED"
+   ss -ltn '( sport = :8311 )' | grep -q ':8311' && echo "RUNNING" || echo "STOPPED"
    ```
-   - If `RUNNING`: **do not restart** — inform the user immediately that Web Studio is ready at `http://127.0.0.1:8000/`.
+   - If `RUNNING`: **do not restart** unless requested — inform the user immediately that Web Studio is ready at `http://127.0.0.1:8311/`.
 2. **Ensure the frontend production bundle exists** (`web/dist/index.html`):
    - If `./web/dist/index.html` is missing, run `cd web && npm install && npm run build` first.
 3. **Start the background daemon with `uv` (`IsDaemon=true`):**
    ```bash
-   uv run --directory . dijay serve --host 127.0.0.1 --port 8000
+   uv run --directory . dijay serve --host 127.0.0.1 --port 8311
    ```
-   - By default, `dijay serve` opens the system browser to `http://127.0.0.1:8000/`.
+   - Default port is `8311`. If another process is already listening on the target port, `dijay serve` automatically terminates it (`SIGTERM`, then `SIGKILL`) before binding.
+   - By default, `dijay serve` opens the system browser to `http://127.0.0.1:8311/`.
    - Pass `--no-open-browser` (or `DIJAY_OPEN_BROWSER=0`) if the user wants the server running headless without opening a browser tab.
-4. Once started, always share the clickable URL `http://127.0.0.1:8000/` with the user.
+4. Once started, always share the clickable URL `http://127.0.0.1:8311/` with the user.
 
 ---
 
@@ -84,7 +85,7 @@ Use for project initialization, ingest, GPU batching, serving, or when an intera
 - `dijay init <project>` / `dijay add <project> <urls_or_files...>` / `dijay audit <project>`
 - `dijay upscale <project>` / `dijay enhance <project>` / `dijay analyze <project>`
 - `dijay plan <project>` / `dijay preview <project>` / `dijay render <project>` / `dijay master <project>`
-- `dijay serve [--host 127.0.0.1] [--port 8000] [--open-browser/--no-open-browser]`
+- `dijay serve [--host 127.0.0.1] [--port 8311] [--open-browser/--no-open-browser]`
 
 ---
 

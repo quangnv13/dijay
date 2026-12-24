@@ -10,7 +10,13 @@ import {
   Sliders,
   Volume2,
 } from 'lucide-react';
-import { createProject, importProjectArchive, listProjects, listTracks } from './api/client';
+import {
+  createProject,
+  deleteProject,
+  importProjectArchive,
+  listProjects,
+  listTracks,
+} from './api/client';
 import { useRoute } from './hooks/useRoute';
 import { LanguageSwitcher, useI18n } from './i18n';
 import type { TranslationKey } from './i18n/translations';
@@ -41,6 +47,13 @@ export default function App() {
   const [newProjectName, setNewProjectName] = useState('');
   const [showNewInput, setShowNewInput] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [importProgress, setImportProgress] = useState<{
+    fileName: string;
+    phase: 'uploading' | 'extracting';
+    loaded: number;
+    total: number;
+    pct: number;
+  } | null>(null);
 
   const selectedProject = route.page === 'projects' ? '' : route.slug;
 
@@ -106,16 +119,50 @@ export default function App() {
   const handleImportArchive = useCallback(
     async (file: File) => {
       setErrorMsg(null);
+      setImportProgress({
+        fileName: file.name,
+        phase: 'uploading',
+        loaded: 0,
+        total: file.size,
+        pct: 0,
+      });
       try {
-        const res = await importProjectArchive(file, { autoRename: true });
+        const res = await importProjectArchive(file, {
+          autoRename: true,
+          onProgress: (info) => {
+            setImportProgress({
+              fileName: file.name,
+              phase: info.phase,
+              loaded: info.loaded,
+              total: info.total,
+              pct: info.pct,
+            });
+          },
+        });
         await refreshProjects();
         setActiveTab('import');
         navigate({ page: 'studio', slug: res.import.project_name });
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setImportProgress(null);
       }
     },
     [navigate, refreshProjects],
+  );
+
+  const handleDeleteProject = useCallback(
+    async (slug: string) => {
+      setErrorMsg(null);
+      try {
+        await deleteProject(slug);
+        await refreshProjects();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        throw err;
+      }
+    },
+    [refreshProjects],
   );
 
   // Route 1: Project Directory Landing Page (`/`)
@@ -125,8 +172,10 @@ export default function App() {
         projects={projects}
         loading={loadingProjects}
         errorMsg={errorMsg}
+        importProgress={importProgress}
         onCreateProject={handleCreateProjectByName}
         onImportArchive={handleImportArchive}
+        onDeleteProject={handleDeleteProject}
         onSelectStudio={(slug) => {
           setActiveTab('import');
           navigate({ page: 'studio', slug });

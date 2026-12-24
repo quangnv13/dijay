@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Archive, Download, HardDrive, Loader2, Sparkles, X } from 'lucide-react';
+import { Archive, CheckCircle2, Download, HardDrive, Loader2, Sparkles, X } from 'lucide-react';
 import {
   type ArchiveEstimate,
   type ArchiveMode,
   estimateProjectArchive,
-  getProjectExportArchiveUrl,
+  getProjectExportJobDownloadUrl,
+  startProjectExportJob,
 } from '../api/client';
+import { normalizeProgress, watchJobWs } from '../api/ws';
 import { useI18n } from '../i18n';
 
 interface Props {
@@ -59,6 +61,10 @@ export const ArchiveExportModal: React.FC<Props> = ({ projectName, onClose }) =>
   const [estimate, setEstimate] = useState<ArchiveEstimate | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [packing, setPacking] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressMsg, setProgressMsg] = useState('');
+  const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -79,21 +85,44 @@ export const ArchiveExportModal: React.FC<Props> = ({ projectName, onClose }) =>
     };
   }, [projectName]);
 
-  const handleDownload = () => {
-    const url = getProjectExportArchiveUrl(projectName, selectedMode);
+  const triggerDownload = (url: string, filename: string) => {
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${projectName}_${selectedMode}.dijay.zip`;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    onClose();
+  };
+
+  const handleDownload = async () => {
+    setErrorMsg(null);
+    setDownloadUrl(null);
+    setPacking(true);
+    setProgressPct(0);
+    setProgressMsg(t('archive.packing'));
+    try {
+      const job = await startProjectExportJob(projectName, selectedMode);
+      await watchJobWs(job.ws_url, (ev) => {
+        setProgressPct(normalizeProgress(ev.progress));
+        if (ev.message) setProgressMsg(ev.message);
+      });
+      const url = getProjectExportJobDownloadUrl(projectName, job.job_id);
+      setProgressPct(100);
+      setDownloadUrl(url);
+      triggerDownload(url, `${projectName}_${selectedMode}.dijay.zip`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPacking(false);
+    }
   };
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
+      onClick={() => {
+        if (!packing) onClose();
+      }}
     >
       <div
         className="w-full max-w-lg rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl"
@@ -108,8 +137,9 @@ export const ArchiveExportModal: React.FC<Props> = ({ projectName, onClose }) =>
           </div>
           <button
             type="button"
+            disabled={packing}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200"
+            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200 disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
@@ -129,8 +159,13 @@ export const ArchiveExportModal: React.FC<Props> = ({ projectName, onClose }) =>
               <button
                 key={opt.mode}
                 type="button"
-                onClick={() => setSelectedMode(opt.mode)}
-                className={`flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition ${
+                disabled={packing}
+                onClick={() => {
+                  setSelectedMode(opt.mode);
+                  setDownloadUrl(null);
+                  setProgressPct(0);
+                }}
+                className={`flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
                   active
                     ? 'border-cyan-500/70 bg-cyan-500/10'
                     : 'border-zinc-800 bg-zinc-900/50 hover:border-zinc-700'
@@ -168,22 +203,75 @@ export const ArchiveExportModal: React.FC<Props> = ({ projectName, onClose }) =>
           })}
         </div>
 
+        {(packing || downloadUrl) && (
+          <div className="mt-5 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                {packing ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                    {t('archive.packing')}
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                    {t('archive.ready')}
+                  </>
+                )}
+              </span>
+              <span className="font-mono font-bold text-cyan-300">{progressPct}%</span>
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className={`h-full rounded-full transition-all duration-150 ${
+                  downloadUrl
+                    ? 'bg-gradient-to-r from-emerald-400 to-cyan-400'
+                    : 'bg-gradient-to-r from-cyan-400 to-fuchsia-400'
+                }`}
+                style={{ width: `${Math.max(packing ? 3 : 0, progressPct)}%` }}
+              />
+            </div>
+            {progressMsg && (
+              <p className="mt-2 truncate font-mono text-[11px] text-zinc-400" title={progressMsg}>
+                {progressMsg}
+              </p>
+            )}
+          </div>
+        )}
+
         <div className="mt-6 flex items-center justify-end gap-2.5">
           <button
             type="button"
+            disabled={packing}
             onClick={onClose}
-            className="rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 transition hover:bg-zinc-800"
+            className="rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40"
           >
-            {t('archive.cancel')}
+            {downloadUrl ? t('archive.close') : t('archive.cancel')}
           </button>
-          <button
-            type="button"
-            onClick={handleDownload}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 px-4 py-2 text-xs font-bold text-zinc-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110"
-          >
-            <Download className="h-4 w-4" />
-            {t('archive.download')}
-          </button>
+          {downloadUrl ? (
+            <button
+              type="button"
+              onClick={() => triggerDownload(downloadUrl, `${projectName}_${selectedMode}.dijay.zip`)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-4 py-2 text-xs font-bold text-zinc-950 shadow-lg shadow-emerald-500/20 transition hover:brightness-110"
+            >
+              <Download className="h-4 w-4" />
+              {t('archive.downloadAgain')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={packing || loading}
+              onClick={() => void handleDownload()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 px-4 py-2 text-xs font-bold text-zinc-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {packing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+              {packing ? `${progressPct}%` : t('archive.download')}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -7,10 +7,12 @@ import {
   ExternalLink,
   FolderPlus,
   ListMusic,
+  Loader2,
   Play,
   Radio,
   Sliders,
   Sparkles,
+  Trash2,
   Upload,
   Volume2,
 } from 'lucide-react';
@@ -19,22 +21,46 @@ import { LanguageSwitcher, useI18n } from '../i18n';
 import { formatDateTime } from '../i18n/translations';
 import type { ProjectSummary } from '../types/dijay';
 
+interface ImportProgressState {
+  fileName: string;
+  phase: 'uploading' | 'extracting';
+  loaded: number;
+  total: number;
+  pct: number;
+}
+
 interface Props {
   projects: ProjectSummary[];
   loading: boolean;
   errorMsg: string | null;
+  importProgress: ImportProgressState | null;
   onCreateProject: (name: string) => Promise<void>;
   onImportArchive: (file: File) => Promise<void>;
+  onDeleteProject: (slug: string) => Promise<void>;
   onSelectStudio: (slug: string) => void;
   onSelectLive: (slug: string) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i += 1;
+  }
+  return i === 0 ? `${Math.round(val)} B` : `${val.toFixed(1)} ${units[i]}`;
 }
 
 export const ProjectsPage: React.FC<Props> = ({
   projects,
   loading,
   errorMsg,
+  importProgress,
   onCreateProject,
   onImportArchive,
+  onDeleteProject,
   onSelectStudio,
   onSelectLive,
 }) => {
@@ -43,7 +69,20 @@ export const ProjectsPage: React.FC<Props> = ({
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
   const [exportProjectName, setExportProjectName] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await onDeleteProject(deleteTarget);
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,6 +175,37 @@ export const ProjectsPage: React.FC<Props> = ({
         {errorMsg && (
           <div className="mb-6 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-sm text-rose-300">
             {errorMsg}
+          </div>
+        )}
+
+        {importProgress && (
+          <div className="mb-6 rounded-2xl border border-cyan-500/40 bg-cyan-500/10 p-4">
+            <div className="flex items-center justify-between gap-3 text-xs font-semibold text-cyan-200">
+              <span className="inline-flex items-center gap-2 truncate">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-cyan-400" />
+                <span className="truncate">
+                  {importProgress.phase === 'extracting'
+                    ? t('projects.importExtracting', { name: importProgress.fileName })
+                    : t('projects.importUploading', {
+                        name: importProgress.fileName,
+                        pct: importProgress.pct,
+                        loaded: formatBytes(importProgress.loaded),
+                        total: formatBytes(importProgress.total),
+                      })}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-cyan-300">{importProgress.pct}%</span>
+            </div>
+            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-zinc-900">
+              <div
+                className={`h-full rounded-full transition-all duration-150 ${
+                  importProgress.phase === 'extracting'
+                    ? 'animate-pulse bg-gradient-to-r from-emerald-400 to-cyan-400'
+                    : 'bg-gradient-to-r from-cyan-400 to-fuchsia-400'
+                }`}
+                style={{ width: `${Math.max(4, importProgress.pct)}%` }}
+              />
+            </div>
           </div>
         )}
 
@@ -250,36 +320,41 @@ export const ProjectsPage: React.FC<Props> = ({
                         </span>
                       )}
                     </div>
-
-                    <div className="mt-4 flex items-center gap-1.5 text-[11px] text-zinc-500">
-                      <Clock className="h-3.5 w-3.5" />
-                      {t('projects.updated', { date: formatDateTime(p.updated_at, lang) })}
-                    </div>
                   </div>
 
-                  {/* Action footer */}
-                  <div className="mt-5 flex items-center gap-2 border-t border-zinc-800/80 pt-4">
-                    <button
-                      type="button"
-                      onClick={() => onSelectStudio(p.project_name)}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-950/80 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-cyan-500/60 hover:text-cyan-200"
-                    >
-                      <Sliders className="h-3.5 w-3.5 text-cyan-400" />
-                      {t('projects.openStudio')}
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="mt-4 flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-500">
+                      <Clock className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        {t('projects.updated', { date: formatDateTime(p.updated_at, lang) })}
+                      </span>
+                    </div>
 
                     <button
                       type="button"
                       onClick={() => onSelectLive(p.project_name)}
-                      className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition ${
+                      title={t('projects.liveDeck')}
+                      aria-label={t('projects.liveDeck')}
+                      className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition ${
                         hasExport
                           ? 'bg-gradient-to-r from-fuchsia-500 via-purple-500 to-cyan-500 text-white shadow-lg shadow-fuchsia-500/20 hover:brightness-110'
                           : 'border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
                       }`}
                     >
                       <Play className="h-3.5 w-3.5 fill-current" />
-                      {t('projects.liveDeck')}
+                    </button>
+                  </div>
+
+                  {/* Action footer */}
+                  <div className="mt-4 flex items-center gap-2 border-t border-zinc-800/80 pt-4">
+                    <button
+                      type="button"
+                      onClick={() => onSelectStudio(p.project_name)}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-zinc-700/80 bg-zinc-950/80 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-cyan-500/60 hover:text-cyan-200"
+                    >
+                      <Sliders className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                      {t('projects.openStudio')}
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0" />
                     </button>
 
                     <button
@@ -289,6 +364,15 @@ export const ProjectsPage: React.FC<Props> = ({
                       className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950/80 text-zinc-400 transition hover:border-cyan-500/50 hover:text-cyan-300"
                     >
                       <Download className="h-3.5 w-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(p.project_name)}
+                      title={t('projects.deleteTooltip')}
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950/80 text-zinc-400 transition hover:border-rose-500/50 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
 
                     <a
@@ -313,6 +397,57 @@ export const ProjectsPage: React.FC<Props> = ({
           projectName={exportProjectName}
           onClose={() => setExportProjectName(null)}
         />
+      )}
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!deleting) setDeleteTarget(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-rose-500/30 bg-zinc-950 p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-400">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-zinc-100">
+                  {t('projects.deleteTitle', { name: deleteTarget })}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  {t('projects.deleteDesc')}
+                </p>
+              </div>
+            </div>
+            <div className="mt-6 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-xl border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-semibold text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-40"
+              >
+                {t('archive.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-400 disabled:opacity-50"
+              >
+                {deleting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {deleting ? t('projects.deleting') : t('projects.deleteConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

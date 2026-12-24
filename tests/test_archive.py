@@ -257,11 +257,29 @@ def test_api_export_estimate_and_import_endpoints(tmp_path: Path) -> None:
         assert est_data["project_name"] == "api_set"
         assert set(est_data["modes"].keys()) == {"lite", "working", "full"}
 
-        exp_resp = client.get("/api/projects/api_set/export?mode=lite")
+        exp_resp = client.get("/api/projects/api_set/archive/export?mode=lite")
         assert exp_resp.status_code == 200
         assert "application/zip" in exp_resp.headers["content-type"]
         assert "api_set_lite.dijay.zip" in exp_resp.headers["content-disposition"]
         zip_bytes = exp_resp.content
+
+        # Async export job with WebSocket progress -> immediate download
+        job_resp = client.post("/api/projects/api_set/archive/export/jobs?mode=lite")
+        assert job_resp.status_code == 202
+        job_data = job_resp.json()
+        job_id = job_data["job_id"]
+        with client.websocket_connect(job_data["ws_url"]) as ws:
+            events = []
+            while True:
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev.get("status") in {"completed", "failed"}:
+                    break
+        assert events[-1]["status"] == "completed"
+        dl_resp = client.get(f"/api/projects/api_set/archive/export/jobs/{job_id}/download")
+        assert dl_resp.status_code == 200
+        assert "application/zip" in dl_resp.headers["content-type"]
+        assert len(dl_resp.content) > 0
 
         # Conflict when importing with same name
         conflict_resp = client.post(

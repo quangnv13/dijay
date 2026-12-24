@@ -6,10 +6,11 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
@@ -206,6 +207,7 @@ def export_project_archive(
     *,
     mode: ArchiveMode = "lite",
     project_name: str | None = None,
+    progress_callback: Callable[[int, int, int, int, str], None] | None = None,
 ) -> ArchiveManifest:
     """Pack a dijay project directory into a portable `.zip` archive.
 
@@ -220,12 +222,14 @@ def export_project_archive(
     state = load_project(project_json)
     slug = _validate_slug(project_name or state.project_name or root.name)
     files = collect_project_files(root, mode=mode)
-    total_bytes = sum(abs_path.stat().st_size for abs_path, _rel in files)
+    file_sizes = [abs_path.stat().st_size for abs_path, _rel in files]
+    total_bytes = sum(file_sizes)
+    total_files = len(files)
 
     manifest = ArchiveManifest(
         project_name=slug,
         mode=mode,
-        file_count=len(files),
+        file_count=total_files,
         total_bytes=total_bytes,
     )
 
@@ -239,6 +243,19 @@ def export_project_archive(
     os.close(fd)
     tmp_path = Path(tmp_name)
 
+    done_bytes = 0
+    last_emit_ts = 0.0
+    chunk_size = 4 * 1024 * 1024  # 4 MiB chunks for smooth progress on large WAVs
+
+    def _emit(done_files_count: int, cur_rel: str, *, force: bool = False) -> None:
+        if progress_callback is None:
+            return
+        nonlocal last_emit_ts
+        now = time.monotonic()
+        if force or (now - last_emit_ts) >= 0.12:
+            last_emit_ts = now
+            progress_callback(done_files_count, total_files, done_bytes, total_bytes, cur_rel)
+
     try:
         with zipfile.ZipFile(tmp_path, mode="w", allowZip64=True) as zf:
             zf.writestr(
@@ -246,9 +263,24 @@ def export_project_archive(
                 manifest.model_dump_json(indent=2) + "\n",
                 compress_type=zipfile.ZIP_DEFLATED,
             )
-            for abs_path, rel in files:
-                arcname = f"{slug}/{rel.as_posix()}"
-                zf.write(abs_path, arcname=arcname, compress_type=_compression_for(rel))
+            _emit(0, ARCHIVE_MANIFEST_NAME, force=True)
+            for idx, (abs_path, rel) in enumerate(files):
+                rel_posix = rel.as_posix()
+                arcname = f"{slug}/{rel_posix}"
+                comp = _compression_for(rel)
+                stat = abs_path.stat()
+                zinfo = zipfile.ZipInfo.from_file(abs_path, arcname=arcname)
+                zinfo.compress_type = comp
+                zinfo.file_size = stat.st_size
+                with abs_path.open("rb") as src, zf.open(zinfo, mode="w", force_zip64=True) as dst:
+                    while True:
+                        buf = src.read(chunk_size)
+                        if not buf:
+                            break
+                        dst.write(buf)
+                        done_bytes += len(buf)
+                        _emit(idx, rel_posix)
+                _emit(idx + 1, rel_posix, force=(idx + 1 == total_files))
         os.replace(tmp_path, output_zip_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)

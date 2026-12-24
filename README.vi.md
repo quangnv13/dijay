@@ -36,7 +36,7 @@ Hãy clone repo git@github.com:quangnv13/dijay.git về máy và tự động c�
 1. Tự kiểm tra và cài các công cụ hệ thống còn thiếu (uv, ffmpeg, ffprobe, rubberband, Node.js/npm).
 2. Chạy `uv sync` và build giao diện Web Studio (`cd web && npm install && npm run build`).
 3. Kết nối `dijay-mcp.json` (trỏ đúng về thư mục repo vừa clone và `./projects`) và làm theo hướng dẫn trong AGENTS.vi.md.
-4. Khởi động Web Studio (`uv run dijay serve --host 127.0.0.1 --port 8000`) và hướng dẫn tôi từng bước tạo set nonstop đầu tiên!
+4. Khởi động Web Studio (`uv run dijay serve --host 127.0.0.1 --port 8311`) và hướng dẫn tôi từng bước tạo set nonstop đầu tiên!
 ```
 
 Sau khi giao diện mở lên, bạn chỉ việc ra lệnh bằng tiếng Việt hoặc tiếng Anh tự nhiên:
@@ -159,7 +159,7 @@ uv sync
 cd web && npm install && npm run build && cd ..
 
 # Khởi chạy Web Studio song ngữ EN/VI
-uv run dijay serve --host 127.0.0.1 --port 8000
+uv run dijay serve --host 127.0.0.1 --port 8311
 
 # Hoặc chạy từng bước qua CLI
 uv run dijay init my_set
