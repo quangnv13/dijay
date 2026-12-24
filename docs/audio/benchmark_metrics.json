@@ -1,0 +1,60 @@
+{
+  "generated_at": "2026-12-24T02:44:45.649503+00:00",
+  "sample_rate_hz": 44100,
+  "duration_sec": 14.0,
+  "synthesis_bpm": 136.0,
+  "synthesis_seed": 20261224,
+  "apollo_checkpoint": "models/apollo/apollo_model_uni.ckpt",
+  "opus_encoding": {
+    "codec": "libopus",
+    "bitrate": "64k",
+    "bandwidth_cutoff_hz": 12000,
+    "audit_source_tier": "lossy_stream",
+    "audit_needs_apollo": true,
+    "audit_raw_cutoff_hz": 11937.1,
+    "decoded_true_peak_dbtp": -4.842
+  },
+  "alignment_and_loudness": {
+    "opus_priming_offset_samples": 0,
+    "apollo_priming_offset_samples": 0,
+    "reference_integrated_lufs": -14.664,
+    "opus_loudness_match_gain_db": -1.0549,
+    "apollo_loudness_match_gain_db": -1.5099,
+    "apollo_restored_true_peak_dbtp": -4.545
+  },
+  "metrics": {
+    "hf_lsd_12_21khz_db": {
+      "opus": 90.6303,
+      "apollo_restored": 13.6341,
+      "reduction_pct": 84.96
+    },
+    "full_band_lsd_50hz_21khz_db": {
+      "opus": 59.5682,
+      "apollo_restored": 10.0218,
+      "reduction_pct": 83.18
+    },
+    "hf_energy_14_21khz_ratio": {
+      "lossless_ref": 1.0,
+      "opus": 0.0,
+      "apollo_restored": 0.114,
+      "recovery_toward_ref_pct": 11.4
+    },
+    "spectral_cutoff_99_5pct_hz": {
+      "lossless_ref": 21307.8,
+      "opus": 11938.5,
+      "apollo_restored": 19168.6,
+      "recovery_toward_ref_pct": 77.17
+    },
+    "multi_resolution_stft_loss": {
+      "opus": 5.0726,
+      "apollo_restored": 1.0017,
+      "reduction_pct": 80.25
+    }
+  },
+  "artifacts": {
+    "lossless_ref_wav": "docs/audio/sample_01_lossless_ref.wav",
+    "opus_lossy_wav": "docs/audio/sample_02_opus_64k.wav",
+    "apollo_restored_wav": "docs/audio/sample_03_opus_apollo_restored.wav",
+    "spectrogram_png": "docs/assets/opus-vs-apollo-spectrogram.png"
+  }
+}

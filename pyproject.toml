@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dijay"
+version = "0.1.0"
+description = "Auto-DJ pipeline and Web Studio for nonstop Vinahouse, Vietmix, and Club Remix sets"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "typer>=0.15",
+  "pydantic>=2.10",
+  "pydantic-settings>=2.7",
+  "yt-dlp[default]",
+  "numpy>=1.26,<2.3",
+  "scipy>=1.13",
+  "soundfile>=0.12.1",
+  "pyloudnorm>=0.1.1",
+  "pedalboard>=0.9.16",
+  "pyrubberband>=0.4.0",
+  "essentia==2.1b6.dev1389",
+  "matplotlib>=3.9",
+  "mcp>=1.26,<2",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "httpx>=0.27",
+  "matchering>=2.0.6",
+  "pytest>=8.0",
+]
+
+[project.optional-dependencies]
+cpu-ai = [
+  "torch>=2.4,<2.6",
+  "huggingface-hub>=0.26",
+]
+gpu = [
+  "torch>=2.4,<2.6",
+  "torchaudio>=2.4,<2.6",
+  "allin1>=1.1.0",
+  "audio-separator[gpu]>=0.30",
+  "demucs>=4.0",
+  "faster-whisper>=1.1",
+  "huggingface-hub>=0.26",
+  "omegaconf>=2.3",
+  "einops>=0.8",
+]
+dev = [
+  "pytest-asyncio>=0.24",
+  "ruff>=0.8",
+]
+
+[project.scripts]
+dijay = "dijay.cli:app"
+dijay-mcp = "dijay.mcp.server:main"
+dijay-worker = "dijay.ai.worker_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dijay"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

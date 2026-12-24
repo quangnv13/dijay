@@ -1,0 +1,226 @@
+"""Project CRUD & portable archive export/import routes (`/api/projects`)."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+from dijay.api.deps import get_api_settings, resolve_project, validate_safe_segment
+from dijay.api.routes.export import _export_status_payload
+from dijay.archive import (
+    ArchiveConflictError,
+    ArchiveError,
+    ArchiveMode,
+    estimate_archive_sizes,
+    export_project_archive,
+    import_project_archive,
+)
+from dijay.config import ProjectPaths
+from dijay.models import ProjectState, load_project, save_project
+
+router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+
+
+class CreateProjectRequest(BaseModel):
+    project_name: str = Field(..., min_length=1, max_length=120)
+
+
+def _cleanup_temp_dir(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _summarize_project(paths: ProjectPaths, state: ProjectState) -> dict[str, Any]:
+    return {
+        "project_name": state.project_name,
+        "track_count": len(state.tracks),
+        "has_mix_plan": paths.mix_plan_json.is_file(),
+        "has_r3_report": paths.r3_filter_report_json.is_file(),
+        "last_export": state.last_export.model_dump(mode="json") if state.last_export else None,
+        "created_at": state.created_at.isoformat(),
+        "updated_at": state.updated_at.isoformat(),
+        "root": str(paths.root),
+    }
+
+
+@router.get("")
+def list_projects(request: Request) -> dict[str, Any]:
+    cfg = get_api_settings(request)
+    projects: list[dict[str, Any]] = []
+    if cfg.projects_dir.is_dir():
+        for entry in sorted(cfg.projects_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir():
+                continue
+            p_paths = ProjectPaths(root=entry)
+            if not p_paths.project_json.is_file():
+                continue
+            try:
+                state = load_project(p_paths.project_json)
+                projects.append(_summarize_project(p_paths, state))
+            except Exception:
+                continue
+    return {
+        "projects_dir": str(cfg.projects_dir),
+        "projects": projects,
+    }
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_project(request: Request, body: CreateProjectRequest) -> dict[str, Any]:
+    cfg = get_api_settings(request)
+    name = validate_safe_segment(body.project_name.strip(), label="project_name")
+    base_resolved = cfg.projects_dir.resolve()
+    cfg.projects_dir.mkdir(parents=True, exist_ok=True)
+    proj_root = (cfg.projects_dir.resolve() / name).resolve()
+    if not proj_root.is_relative_to(base_resolved) or proj_root == base_resolved:
+        raise HTTPException(status_code=403, detail="Forbidden project path")
+    paths = ProjectPaths(root=proj_root)
+    if paths.project_json.is_file():
+        raise HTTPException(status_code=409, detail=f"Project '{name}' already exists")
+    paths.ensure_dirs()
+    state = ProjectState(project_name=name)
+    save_project(paths.project_json, state)
+    return _summarize_project(paths, state)
+
+
+@router.post("/import", status_code=status.HTTP_201_CREATED)
+async def import_project(
+    request: Request,
+    file: UploadFile = File(...),
+    project_name: str | None = Form(default=None),
+    overwrite: bool = Form(default=False),
+    auto_rename: bool = Form(default=False),
+) -> dict[str, Any]:
+    cfg = get_api_settings(request)
+    filename = file.filename or "archive.zip"
+    if not filename.lower().endswith(".zip"):
+        raise HTTPException(
+            status_code=400,
+            detail="Archive file must be a .zip (or .dijay.zip) file.",
+        )
+
+    cleaned_target: str | None = None
+    if project_name is not None and project_name.strip():
+        cleaned_target = validate_safe_segment(project_name.strip(), label="project_name")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="dijay_upload_"))
+    tmp_zip = tmp_dir / "upload.zip"
+    try:
+        with tmp_zip.open("wb") as dst:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst.write(chunk)
+
+        result = import_project_archive(
+            tmp_zip,
+            cfg.projects_dir,
+            target_project_name=cleaned_target,
+            overwrite=overwrite,
+            auto_rename=auto_rename,
+        )
+    except ArchiveConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+        _cleanup_temp_dir(tmp_dir)
+
+    imported_paths = ProjectPaths(root=Path(result.root))
+    imported_state = load_project(imported_paths.project_json)
+    return {
+        "import": result.model_dump(mode="json"),
+        "project": _summarize_project(imported_paths, imported_state),
+    }
+
+
+@router.get("/{project_name}/archive/estimate")
+def estimate_project_archive(request: Request, project_name: str) -> dict[str, Any]:
+    _cfg, paths, state = resolve_project(request, project_name)
+    est = estimate_archive_sizes(paths.root, state.project_name)
+    return est.model_dump(mode="json")
+
+
+def _build_archive_export_response(
+    paths: ProjectPaths,
+    state: ProjectState,
+    mode: ArchiveMode,
+) -> FileResponse:
+    slug = state.project_name
+    download_name = f"{slug}_{mode}.dijay.zip"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="dijay_export_"))
+    tmp_zip = tmp_dir / download_name
+    try:
+        export_project_archive(paths.root, tmp_zip, mode=mode, project_name=slug)
+    except ArchiveError as exc:
+        _cleanup_temp_dir(tmp_dir)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        _cleanup_temp_dir(tmp_dir)
+        raise
+
+    return FileResponse(
+        path=tmp_zip,
+        media_type="application/zip",
+        filename=download_name,
+        background=BackgroundTask(_cleanup_temp_dir, tmp_dir),
+    )
+
+
+@router.get("/{project_name}/archive/export")
+def export_project_archive_endpoint(
+    request: Request,
+    project_name: str,
+    mode: ArchiveMode = Query(default="lite"),
+) -> FileResponse:
+    _cfg, paths, state = resolve_project(request, project_name)
+    return _build_archive_export_response(paths, state, mode)
+
+
+@router.get("/{project_name}/export", response_model=None)
+def export_project(
+    request: Request,
+    project_name: str,
+    mode: ArchiveMode | None = Query(default=None),
+) -> Response:
+    _cfg, paths, state = resolve_project(request, project_name)
+    if mode is None:
+        return JSONResponse(_export_status_payload(state.project_name, paths, state))
+    return _build_archive_export_response(paths, state, mode)
+
+
+@router.get("/{project_name}")
+def get_project_detail(request: Request, project_name: str) -> dict[str, Any]:
+    _cfg, paths, state = resolve_project(request, project_name)
+    summary = _summarize_project(paths, state)
+    summary["schema_version"] = state.schema_version
+    summary["mix_plan_path"] = state.mix_plan_path
+    summary["track_ids"] = list(state.tracks.keys())
+    return summary
+
+
+@router.delete("/{project_name}")
+def delete_project(request: Request, project_name: str) -> dict[str, Any]:
+    _cfg, paths, state = resolve_project(request, project_name)
+    shutil.rmtree(paths.root)
+    return {"deleted": True, "project_name": state.project_name}

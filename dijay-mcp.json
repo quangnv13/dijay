@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "dijay-mcp": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        ".",
+        "dijay-mcp"
+      ],
+      "env": {
+        "DIJAY_PROJECTS_DIR": "./projects"
+      }
+    }
+  }
+}
