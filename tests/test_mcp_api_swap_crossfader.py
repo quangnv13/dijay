@@ -508,11 +508,26 @@ def test_mcp_update_transition_set_mix_plan_and_sampler_preservation_r2_r3(
         dijay_update_transition("mcp_r2_r3_proj", index=1, cue_out_bar=3)
     assert paths.mix_plan_json.read_bytes() == before_sz
 
-    # dijay_set_mix_plan rejects overlap & invalid R2/R3 atomically
+    # dijay_set_mix_plan rejects overlap & invalid R2/R3 (including bool crossfader_beats) atomically
     bad_plan_dict = json.loads(paths.mix_plan_json.read_text(encoding="utf-8"))
     bad_plan_dict["transitions"][1]["cue_out_bar"] = 3
     with pytest.raises(ValueError, match="overlaps"):
         dijay_set_mix_plan("mcp_r2_r3_proj", bad_plan_dict)
+    assert paths.mix_plan_json.read_bytes() == before_sz
+
+    for bad_bool in (True, False):
+        bool_plan_dict = json.loads(paths.mix_plan_json.read_text(encoding="utf-8"))
+        bool_plan_dict["transitions"][0]["crossfader_beats"] = bad_bool
+        with pytest.raises(ValueError, match="boolean"):
+            dijay_set_mix_plan("mcp_r2_r3_proj", bool_plan_dict)
+        assert paths.mix_plan_json.read_bytes() == before_sz
+
+    sugg_bool_plan = json.loads(paths.mix_plan_json.read_text(encoding="utf-8"))
+    sugg_bool_plan["transitions"][0]["suggestions"] = [
+        {"id": "s_bad", "base_transition": "bass_swap", "crossfader_beats": True}
+    ]
+    with pytest.raises(ValueError, match="boolean"):
+        dijay_set_mix_plan("mcp_r2_r3_proj", sugg_bool_plan)
     assert paths.mix_plan_json.read_bytes() == before_sz
 
     # dijay_set_mix_plan round-trips valid R2/R3 fields
@@ -657,6 +672,33 @@ def test_mcp_preview_qc_render_master_and_stdio_r2_r3(
         )
         assert r_bad.is_error
 
+        plan_bytes_before_stdio = paths.mix_plan_json.read_bytes()
+        for bad_bool in (True, False):
+            r_bool = client.call_tool(
+                "dijay_update_transition",
+                {
+                    "project": "mcp_audio_r2_r3",
+                    "index": 0,
+                    "crossfader_beats": bad_bool,
+                },
+            )
+            assert r_bool.is_error, f"Expected is_error=True for crossfader_beats={bad_bool!r}"
+            assert paths.mix_plan_json.read_bytes() == plan_bytes_before_stdio
+
+            bad_plan = json.loads(plan_bytes_before_stdio.decode("utf-8"))
+            bad_plan["transitions"][0]["crossfader_beats"] = bad_bool
+            r_set_bool = client.call_tool(
+                "dijay_set_mix_plan",
+                {
+                    "project": "mcp_audio_r2_r3",
+                    "plan": bad_plan,
+                },
+            )
+            assert r_set_bool.is_error, (
+                f"Expected is_error=True for dijay_set_mix_plan crossfader_beats={bad_bool!r}"
+            )
+            assert paths.mix_plan_json.read_bytes() == plan_bytes_before_stdio
+
 
 # ---------------------------------------------------------------------------
 # 2. FastAPI Plan Routes R2/R3 Tests
@@ -772,6 +814,13 @@ def test_api_plan_patch_get_put_check_pair_and_422_atomicity_r2_r3(tmp_path: Pat
             {"crossfader_beats": 0},
             {"crossfader_beats": -1.5},
             {"crossfader_beats": 65.0},
+            {"crossfader_beats": True},
+            {"crossfader_beats": False},
+            {
+                "suggestions": [
+                    {"id": "s_bad", "base_transition": "bass_swap", "crossfader_beats": True}
+                ]
+            },
         ):
             r_bad = client.patch(
                 "/api/projects/api_plan_r2_r3/plan/transitions/0",
@@ -779,6 +828,45 @@ def test_api_plan_patch_get_put_check_pair_and_422_atomicity_r2_r3(tmp_path: Pat
             )
             assert r_bad.status_code == 422, f"Expected 422 for {bad_body}, got {r_bad.status_code}"
             assert paths.mix_plan_json.read_bytes() == before_bytes
+
+        # Non-standard raw JSON NaN/Infinity/-Infinity returns 422 (never 500) and stays atomic
+        for raw_nonfinite in (
+            b'{"crossfader_beats": NaN}',
+            b'{"crossfader_beats": Infinity}',
+            b'{"crossfader_beats": -Infinity}',
+        ):
+            r_nf = client.patch(
+                "/api/projects/api_plan_r2_r3/plan/transitions/0",
+                content=raw_nonfinite,
+                headers={"content-type": "application/json"},
+            )
+            assert r_nf.status_code == 422, f"Expected 422 for {raw_nonfinite!r}, got {r_nf.status_code}"
+            assert paths.mix_plan_json.read_bytes() == before_bytes
+
+        # PUT /plan rejects boolean crossfader_beats atomically with 422
+        for bad_bool in (True, False):
+            bad_put_payload = json.loads(before_bytes.decode("utf-8"))
+            bad_put_payload["transitions"][0]["crossfader_beats"] = bad_bool
+            r_bad_put = client.put("/api/projects/api_plan_r2_r3/plan", json=bad_put_payload)
+            assert r_bad_put.status_code == 422, (
+                f"Expected 422 for PUT crossfader_beats={bad_bool!r}, got {r_bad_put.status_code}"
+            )
+            assert paths.mix_plan_json.read_bytes() == before_bytes
+
+        # Re-verify explicit {"crossfader_beats": null} clears after a numeric set
+        r_set_num = client.patch(
+            "/api/projects/api_plan_r2_r3/plan/transitions/0",
+            json={"crossfader_beats": 3.0},
+        )
+        assert r_set_num.status_code == 200
+        assert r_set_num.json()["transition"]["crossfader_beats"] == pytest.approx(3.0)
+        r_clr_null = client.patch(
+            "/api/projects/api_plan_r2_r3/plan/transitions/0",
+            json={"crossfader_beats": None},
+        )
+        assert r_clr_null.status_code == 200
+        assert r_clr_null.json()["transition"]["crossfader_beats"] is None
+        before_bytes = paths.mix_plan_json.read_bytes()
 
         # Middle-track overlap under cue_in_at_swap (tr0 cue_in=1 + 4 post_swap = 5)
         r_ov_cue = client.patch(

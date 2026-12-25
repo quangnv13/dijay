@@ -8,10 +8,11 @@ import logging
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import soundfile as sf
 from mcp.server.fastmcp import FastMCP
+from pydantic import BeforeValidator
 
 from dijay.api.events import track_agent_activity
 from dijay.config import DijaySettings, ProjectPaths, get_settings
@@ -51,6 +52,22 @@ for _handler in logging.getLogger().handlers:
 logger = logging.getLogger("dijay.mcp")
 
 mcp = FastMCP("dijay-mcp", log_level="WARNING")
+
+
+def _reject_bool_crossfader_beats(
+    value: Any,
+    *,
+    field_name: str = "crossfader_beats",
+) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{field_name} must be a finite number in (0, 64], got boolean {value!r}"
+        )
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(
+            f"{field_name} must be finite and in (0, 64], got {value!r}"
+        )
+    return value
 
 
 def _silence_matchering() -> None:
@@ -236,17 +253,28 @@ def dijay_set_mix_plan(project: str, plan: dict[str, Any]) -> dict[str, Any]:
             payload.setdefault("plan_source", PlanSource.AGENT_DIRECTOR.value)
             if isinstance(payload.get("transitions"), list):
                 stamped_trs: list[Any] = []
-                for raw_tr in payload["transitions"]:
+                for tr_idx, raw_tr in enumerate(payload["transitions"]):
                     if isinstance(raw_tr, dict):
+                        _reject_bool_crossfader_beats(
+                            raw_tr.get("crossfader_beats"),
+                            field_name=f"transitions[{tr_idx}].crossfader_beats",
+                        )
                         tr_copy = dict(raw_tr)
                         tr_copy.setdefault("director_source", PlanSource.AGENT_DIRECTOR.value)
                         if isinstance(tr_copy.get("suggestions"), list):
-                            tr_copy["suggestions"] = [
-                                {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
-                                if isinstance(s, dict)
-                                else s
-                                for s in tr_copy["suggestions"]
-                            ]
+                            stamped_suggs: list[Any] = []
+                            for sugg_idx, s in enumerate(tr_copy["suggestions"]):
+                                if isinstance(s, dict):
+                                    _reject_bool_crossfader_beats(
+                                        s.get("crossfader_beats"),
+                                        field_name=f"transitions[{tr_idx}].suggestions[{sugg_idx}].crossfader_beats",
+                                    )
+                                    stamped_suggs.append(
+                                        {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
+                                    )
+                                else:
+                                    stamped_suggs.append(s)
+                            tr_copy["suggestions"] = stamped_suggs
                         stamped_trs.append(tr_copy)
                     else:
                         stamped_trs.append(raw_tr)
@@ -288,7 +316,7 @@ def dijay_update_transition(
     track_b_entry_mode: str | None = None,
     crossfader_curve: str | None = None,
     crossfader_speed: str | None = None,
-    crossfader_beats: float | None = None,
+    crossfader_beats: Annotated[float | None, BeforeValidator(_reject_bool_crossfader_beats)] = None,
     clear_crossfader_beats: bool = False,
 ) -> dict[str, Any]:
     """Update a single transition in mix_plan.json after validating all safety invariants.
@@ -350,12 +378,19 @@ def dijay_update_transition(
             if notes is not None:
                 tr_dict["notes"] = notes
             if suggestions is not None:
-                tr_dict["suggestions"] = [
-                    {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
-                    if isinstance(s, dict)
-                    else s
-                    for s in suggestions
-                ]
+                validated_suggs: list[Any] = []
+                for sugg_idx, s in enumerate(suggestions):
+                    if isinstance(s, dict):
+                        _reject_bool_crossfader_beats(
+                            s.get("crossfader_beats"),
+                            field_name=f"suggestions[{sugg_idx}].crossfader_beats",
+                        )
+                        validated_suggs.append(
+                            {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
+                        )
+                    else:
+                        validated_suggs.append(s)
+                tr_dict["suggestions"] = validated_suggs
             if sampler_events is not None:
                 validated_evs = [SamplerEventSpec.model_validate(ev) for ev in sampler_events]
                 tr_dict["sampler_events"] = [ev.model_dump(mode="python") for ev in validated_evs]

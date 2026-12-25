@@ -484,5 +484,5 @@ Chạy **1 lần duy nhất** trên bản mix tổng `float32` (cân bằng xuy�
    - Luôn dùng `uv run` với Python 3.11. Không cài gói trực tiếp vào Python hệ thống.
    - Tách biệt rõ dependency nặng của GPU (`[project.optional-dependencies] gpu = [...]`) khỏi dependency nhẹ chạy trên máy local để cài đặt nhanh và sạch.
 6. **Testing & Objective Verification:**
-   - Trước khi đánh dấu xong bất kỳ Phase nào, bắt buộc chạy `uv run pytest` kiểm tra các bài test tự động về DSP (17 FX + DJ Sampler), độ chính xác beatgrid/downbeat, True Peak ceiling, LUFS accuracy, schema/API/MCP validation, và zero-clipping.
+   - Mặc định `uv run pytest` chạy song song (`-n auto`) bộ unit/integration nhanh (loại trừ `e2e` và `slow`, tự dọn `tmp_path` để tránh đầy `/tmp`). Dùng `uv run pytest -m slow`, `uv run pytest -m e2e`, hoặc `uv run pytest -m ""` khi cần kiểm tra toàn bộ các bài test nặng về DSP (17 FX + DJ Sampler), độ chính xác beatgrid/downbeat, True Peak ceiling, LUFS accuracy, schema/API/MCP validation, và zero-clipping.
    - Đối với chất lượng cảm thụ (độ phiêu, độ tròn câu hát), luôn xuất clip preview 30s (`previews/noi_XX_YY.wav`) để người dùng tự nghe duyệt.

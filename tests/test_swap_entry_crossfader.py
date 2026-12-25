@@ -658,6 +658,7 @@ def test_r2_start_zero_at_swap_preserves_pre_downbeat_intro(tmp_path: Path) -> N
     assert abs(freq_vox - 587.33) < 25.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "entry_mode",
     [TrackBEntryMode.CUE_IN_AT_SWAP, TrackBEntryMode.START_ZERO_AT_SWAP],

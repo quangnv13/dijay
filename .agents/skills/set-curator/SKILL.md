@@ -35,7 +35,8 @@ In a nonstop **Peak-Time Party** set (Vietmix 128–132 → Vinahouse 134–142 
 
 ## 3. Shaping the Setlist Order by Event / Mood
 Ask or infer the user's goal, then shape `track_order` accordingly:
-- **Club / Wedding Peak Energy (`peak_party`):** Start accessible & catchy (Vietmix 130–136 BPM) → ramp steadily into Vinahouse 138–142 BPM → put the biggest recognizable anthem near 75–85% of the set → close with a memorable euphoric hook.
+- **No Strict Low-to-High BPM Rule (Dynamic BPM Drops Allowed):** Ordering tracks monotonically from lowest to highest BPM is **not mandatory**. You can raise or drop BPM up and down in waves (e.g., open hot → dip into a melodic breather → surge back up, or follow any custom pacing the user requests), as long as adjacent beat-matched pairs stay within the `±6%` BPM stretch guardrail (or use an intentional tempo-reset transition such as `drop_to_breakdown`, `vinyl_brake`, `echo_freeze`, or `reverb_wash` when changing tempo further).
+- **Club / Wedding Peak Energy (`peak_party`):** Default template starts accessible & catchy (Vietmix 130–136 BPM) → ramps into Vinahouse 138–142 BPM → puts the biggest recognizable anthem near 75–85% of the set → closes with a memorable euphoric hook, with optional mid-set BPM/energy dips whenever the user wants breathing room or wave contrast.
 - **Late-Night / Intimate Room (`harmonic_smooth`):** Prioritize `camelot_distance` 0–1 chains and hypnotic 16-bar blends over shock cuts.
 - **Short Demo / Pilot (3–8 tracks):** Prioritize strong harmonic neighbors where possible so at least half the transitions can showcase smooth 16-bar blends while 1–2 intentional tension points showcase `drop_cut` / `drop_to_breakdown`.
 

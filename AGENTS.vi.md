@@ -4,6 +4,13 @@
 
 > **`dijay`** là ứng dụng **Agent-First Auto-DJ** chuyên tạo **Set Nonstop Quẩy Liên Tục (Vinahouse, Vietmix, Club Remix)**. Người dùng chỉ cần ra lệnh bằng ngôn ngữ tự nhiên và **nghe duyệt bằng tai** — AI Agent đảm nhận toàn bộ luồng từ nhập nhạc chất lượng cao, xử lý AI/Stems, đạo diễn thứ tự bài & hiệu ứng DJ, kiểm định mối nối bằng Auto-QC, cho đến master chuẩn dàn loa hội trường hoặc phát hành streaming/video.
 
+> [!IMPORTANT]
+> **Điều Phối Ngôn Ngữ Tự Động (EN / VI):**
+> - **Khi người dùng chat bằng Tiếng Việt:** Ưu tiên đọc các bản hướng dẫn tiếng Việt (`SKILL.vi.md`, `references/*.vi.md`, `DEVELOPMENT.vi.md`) khi có sẵn để giữ đúng sắc thái thuật ngữ Vinahouse/Vietmix, và phản hồi bằng Tiếng Việt (giữ nguyên tên lệnh CLI/code/FX).
+> - **Khi người dùng chat bằng Tiếng Anh (hoặc ngôn ngữ khác):** Đọc bản tiếng Anh mặc định (`SKILL.md`, `references/*.md`, `DEVELOPMENT.md`) và phản hồi theo ngôn ngữ của người dùng.
+> - **Yêu cầu chỉ định:** Nếu người dùng yêu cầu đổi ngôn ngữ cụ thể, tuân theo ngay.
+> - **Đồng bộ tài liệu:** Khi cập nhật docs hoặc skills, luôn cập nhật song song cả bản `.md` và `.vi.md`.
+
 ---
 
 ## 1. Tính Năng Cốt Lõi
@@ -46,7 +53,7 @@ Khi người dùng prompt mở giao diện (ví dụ: *"mở dijay"*, *"bật di
 
 ## 3. Bản Đồ Skills (`.agents/skills/`) — Đọc Trước Khi Thực Thi
 
-Khi nhận yêu cầu từ người dùng, chọn đúng skill tương ứng và đọc `SKILL.md` (hoặc bản tiếng Việt `SKILL.vi.md`) trước khi hành động:
+Khi nhận yêu cầu từ người dùng, chọn đúng skill tương ứng và đọc hướng dẫn trước khi hành động — áp dụng **Điều Phối Ngôn Ngữ Tự Động** (`SKILL.vi.md` cho prompt Tiếng Việt, `SKILL.md` cho Tiếng Anh/ngôn ngữ khác):
 
 | Tình huống / Ý định của người dùng | Skill cần dùng | Đường dẫn |
 | :--- | :--- | :--- |
@@ -70,7 +77,7 @@ Khi nhận yêu cầu từ người dùng, chọn đúng skill tương ứng và
 | `dijay_list_tracks(project)` | Liệt kê bài hát: BPM, Camelot, năng lượng, chất lượng nguồn & cảnh báo. |
 | `dijay_get_track_dossier(project, track_id)` | Đọc hồ sơ từng Bar: intro/drop/outro, vocal map, lời hát theo bar, điểm Cue đẹp. |
 | `dijay_check_pair(project, track_a, track_b)` | Kiểm tra độ hợp tông Camelot, `%` kéo BPM, rủi ro đè vocal, gợi ý Base/FX cùng khuyến nghị `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats`. |
-| `dijay_suggest_order(project, mode="peak_party")` | Tạo bản nháp thứ tự bài tối ưu BPM + Camelot + Energy Arc. |
+| `dijay_suggest_order(project, mode="peak_party")` | Tạo bản nháp thứ tự bài tham khảo tối ưu BPM + Camelot + Energy Arc (**không** bắt buộc xếp BPM từ thấp tới cao — có thể drop lên xuống linh hoạt theo yêu cầu người dùng). |
 | `dijay_list_fx_catalog()` | Liệt kê đầy đủ 5 Base Transitions, 17 FX Overlays (tên tham số, mặc định, dải hợp lệ), Sampler Presets, `track_b_entry_modes`, `crossfader_curves`, `crossfader_speeds` và schema `crossfader_beats`. |
 | `dijay_list_samples(project)` | Liệt kê các file `.wav` sampler tùy chỉnh trong `projects/<project>/samples/`. |
 | `dijay_set_mix_plan(project, plan)` | Validate và lưu `mix_plan.json` (kiểm tra luật BPM ≤ ±6%, downbeat, giới hạn `crossfader_beats` `(0, 64]`, luật gối bài giữa theo chế độ, không đè bass, đường dẫn `.wav` sampler hợp lệ). |

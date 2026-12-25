@@ -4,6 +4,13 @@
 
 > **`dijay`** is an **Agent-First Auto-DJ** application built for **continuous club & nonstop DJ sets (Vinahouse, Vietmix, Club Remix)**. Users simply direct the set in natural language and **audition by ear** — the AI Agent handles the full workflow from zero-reencode audio ingest, AI restoration & stem separation, musical sequencing & DJ FX choreography, and Auto-QC verification, all the way to PA-club or streaming-ready mastering.
 
+> [!IMPORTANT]
+> **Automatic Language Routing (EN / VI):**
+> - **Vietnamese prompts:** Prefer reading the Vietnamese guides (`SKILL.vi.md`, `references/*.vi.md`, `DEVELOPMENT.vi.md`) when available so Vietnamese club/Vinahouse phrasing is preserved, and reply in Vietnamese (keeping code/CLI/FX identifiers intact).
+> - **English or other languages:** Read the default English guides (`SKILL.md`, `references/*.md`, `DEVELOPMENT.md`) and reply in the user's language.
+> - **Explicit preference:** If the user asks to switch language, honor it immediately.
+> - **Doc parity:** Whenever updating documentation or skills, keep `.md` and `.vi.md` counterparts synchronized.
+
 ---
 
 ## 1. Core Capabilities
@@ -46,7 +53,7 @@ When the user asks to launch the UI (e.g., *"open dijay"*, *"start web studio"*,
 
 ## 3. Skills Map (`.agents/skills/`) — Read Before Acting
 
-Select the matching skill and read its `SKILL.md` (English; parallel Vietnamese guides live in `SKILL.vi.md`) before executing:
+Select the matching skill and read its guide before executing — following **Automatic Language Routing** (`SKILL.vi.md` for Vietnamese prompts, `SKILL.md` for English/other prompts):
 
 | User Intent / Situation | Skill | Path |
 | :--- | :--- | :--- |
@@ -70,7 +77,7 @@ Prefer MCP tools when directing and refining a mix:
 | `dijay_list_tracks(project)` | List tracks: BPM, Camelot key, energy, source tier, and forensic warnings. |
 | `dijay_get_track_dossier(project, track_id)` | Read bar-by-bar dossier: intro/drop/outro segments, vocal map, lyrics per bar, clean cue points. |
 | `dijay_check_pair(project, track_a, track_b)` | Check Camelot compatibility, BPM stretch %, vocal clash risk, and suggested Base/FX combos plus pair-aware `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, and `crossfader_beats`. |
-| `dijay_suggest_order(project, mode="peak_party")` | Generate a mathematical draft track order optimizing BPM + Camelot + Energy Arc. |
+| `dijay_suggest_order(project, mode="peak_party")` | Generate an optional mathematical draft track order optimizing BPM + Camelot + Energy Arc (strict low-to-high BPM order is **not** required — BPM can rise and drop dynamically per user request). |
 | `dijay_list_fx_catalog()` | List all 5 Base Transitions, 17 FX Overlays (parameter names, defaults, valid ranges), Sampler Presets, `track_b_entry_modes`, `crossfader_curves`, `crossfader_speeds`, and `crossfader_beats` schema. |
 | `dijay_list_samples(project)` | List custom `.wav` sampler files in `projects/<project>/samples/`. |
 | `dijay_set_mix_plan(project, plan)` | Validate and persist `mix_plan.json` (enforces BPM ≤ ±6%, downbeats, `crossfader_beats` bounds `(0, 64]`, mode-aware middle-track overlap, no dual bass, valid `.wav` sampler paths). |

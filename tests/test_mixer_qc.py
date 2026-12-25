@@ -498,6 +498,7 @@ def test_qc_detects_bass_clash_vocal_clash_misalignment_and_dip() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_preview_plot_full_mix_streaming_and_cli(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1912,6 +1913,7 @@ def _seed_beatmatch_project(
     return settings, paths, state, plan, shas
 
 
+@pytest.mark.slow
 def test_realworld_integer_rounded_bpm_10ms_grid_and_beatless_intro(tmp_path: Path) -> None:
     from dijay.analysis.structure import _refine_fractional_bpm
     from dijay.mixer.qc import measure_beat_offset_ms

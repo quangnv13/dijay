@@ -33,7 +33,8 @@ Trong một set **Peak-Time Party** liên tục (Vietmix 128–132 → Vinahouse
 
 ## 3. Định Hình Thứ Tự Setlist Theo Sự Kiện / Tâm Trạng
 Hỏi hoặc suy luận mục tiêu của người dùng, rồi sắp xếp `track_order` phù hợp:
-- **Quẩy hội trường / Đám cưới (`peak_party`):** Mở màn dễ nghe, bắt tai (Vietmix 130–136 BPM) → tăng dần lên Vinahouse 138–142 BPM → đặt bài hit quốc dân bùng nổ nhất ở khoảng 75–85% set → kết bằng một câu hook đầy cảm xúc.
+- **Không Bắt Buộc Sắp Xếp BPM Từ Thấp Tới Cao (Linh Hoạt Drop Lên/Xuống):** Tuyệt đối **không ép cứng** thứ tự bài phải tăng dần từ BPM thấp lên cao. Có thể cho BPM và năng lượng lên xuống theo từng đợt sóng (ví dụ: mở căng ngay từ đầu → hạ nhịp tạo khoảng thở melodic → đẩy bùng trở lại, hoặc drop lên xuống tùy ý theo yêu cầu của người dùng), miễn là hai bài beat-match kề nhau giữ trong ngưỡng kéo BPM `±6%` (hoặc dùng chuyển nhịp chủ đích như `drop_to_breakdown`, `vinyl_brake`, `echo_freeze`, `reverb_wash` khi cần đổi nhịp mạnh).
+- **Quẩy hội trường / Đám cưới (`peak_party`):** Mẫu mặc định mở màn dễ nghe, bắt tai (Vietmix 130–136 BPM) → đẩy lên Vinahouse 138–142 BPM → đặt bài hit quốc dân bùng nổ nhất ở khoảng 75–85% set → kết bằng một câu hook đầy cảm xúc, và có thể chèn các nhịp hạ/nâng BPM giữa set tùy vibe người dùng muốn.
 - **Bay đêm / Phòng kín (`harmonic_smooth`):** Ưu tiên chuỗi `camelot_distance` 0–1 và các đoạn blend 16 bar mượt mà thay vì cắt gắt.
 - **Demo / Pilot ngắn (3–8 bài):** Ưu tiên các cặp bài hợp tông để ít nhất một nửa số mối nối thể hiện được blend 16 bar êm mượt, kèm 1–2 điểm nhấn sử dụng `drop_cut` / `drop_to_breakdown`.
 

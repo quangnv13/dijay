@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import inspect
 import json
+import math
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, ValidationError
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from dijay.api.deps import (
     load_all_dossiers_and_structures,
@@ -27,6 +33,7 @@ from dijay.models import (
     SamplerEventSpec,
     TrackBEntryMode,
     TransitionSpec,
+    TransitionSuggestion,
     atomic_write_json,
     save_project,
     utc_now,
@@ -44,7 +51,63 @@ from dijay.planner.sequencer import (
     validate_mix_plan,
 )
 
-router = APIRouter(prefix="/api/projects/{project_name}", tags=["plan"])
+def _reject_bool_crossfader_beats(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"crossfader_beats must be a finite number in (0, 64], got boolean {value!r}"
+        )
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(
+            f"crossfader_beats must be finite and in (0, 64], got {value!r}"
+        )
+    return value
+
+
+def _contains_nonfinite_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_contains_nonfinite_float(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_nonfinite_float(v) for v in value)
+    return False
+
+
+def _sanitize_nonfinite(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_nonfinite(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_nonfinite(v) for v in value)
+    return value
+
+
+class _PlanRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Any]:
+        original = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            try:
+                return await original(request)
+            except RequestValidationError as exc:
+                if _contains_nonfinite_float(exc.errors()):
+                    return JSONResponse(
+                        status_code=422,
+                        content={"detail": jsonable_encoder(_sanitize_nonfinite(exc.errors()))},
+                    )
+                raise
+
+        return handler
+
+
+router = APIRouter(
+    prefix="/api/projects/{project_name}",
+    tags=["plan"],
+    route_class=_PlanRoute,
+)
 
 
 class GeneratePlanRequest(BaseModel):
@@ -79,10 +142,32 @@ class TransitionPatchRequest(BaseModel):
     track_b_entry_mode: TrackBEntryMode | None = None
     crossfader_curve: CrossfaderCurve | None = None
     crossfader_speed: CrossfaderSpeed | None = None
-    crossfader_beats: float | None = Field(default=None, gt=0.0, le=64.0, allow_inf_nan=False)
+    crossfader_beats: Annotated[
+        float | None,
+        BeforeValidator(_reject_bool_crossfader_beats),
+    ] = Field(default=None, gt=0.0, le=64.0, allow_inf_nan=False)
     notes: str | None = None
     suggestions: list[dict[str, Any]] | None = None
     director_source: Literal["auto_script", "agent_director", "user_manual"] | None = None
+
+
+class _StrictTransitionSuggestion(TransitionSuggestion):
+    crossfader_beats: Annotated[
+        float | None,
+        BeforeValidator(_reject_bool_crossfader_beats),
+    ] = Field(default=None, gt=0.0, le=64.0, allow_inf_nan=False)
+
+
+class _StrictTransitionSpec(TransitionSpec):
+    crossfader_beats: Annotated[
+        float | None,
+        BeforeValidator(_reject_bool_crossfader_beats),
+    ] = Field(default=None, gt=0.0, le=64.0, allow_inf_nan=False)
+    suggestions: list[_StrictTransitionSuggestion] = Field(default_factory=list)
+
+
+class MixPlanPutRequest(MixPlan):
+    transitions: list[_StrictTransitionSpec] = Field(default_factory=list)
 
 
 class SamplerEventsPutRequest(BaseModel):
@@ -372,12 +457,13 @@ def reorder_mix_plan(
 
 
 @router.put("/plan")
-def put_mix_plan(request: Request, project_name: str, body: MixPlan) -> dict[str, Any]:
+def put_mix_plan(request: Request, project_name: str, body: MixPlanPutRequest) -> dict[str, Any]:
     cfg, paths, state = resolve_project(request, project_name)
     dossiers, structures = load_all_dossiers_and_structures(paths, state)
 
-    candidate = body.model_copy(
-        update={
+    candidate = MixPlan.model_validate(
+        {
+            **body.model_dump(mode="python"),
             "project_name": body.project_name or state.project_name,
             "updated_at": utc_now(),
         }
@@ -514,6 +600,9 @@ def patch_transition(
         if body.notes is not None:
             tr_dict["notes"] = body.notes
         if body.suggestions is not None:
+            for s in body.suggestions:
+                if isinstance(s, dict):
+                    _reject_bool_crossfader_beats(s.get("crossfader_beats"))
             tr_dict["suggestions"] = body.suggestions
         tr_dict["director_source"] = (
             PlanSource(body.director_source)

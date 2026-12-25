@@ -725,6 +725,7 @@ def test_loudness_convergence_quiet_and_isp_burst_inputs() -> None:
     assert measure_true_peak_2xn_dbtp(m_b, oversample=4) <= -0.95
 
 
+@pytest.mark.slow
 def test_streaming_over_20min_true_peak_and_master_and_export(tmp_path: Path) -> None:
     sr = SAMPLE_RATE
     settings = DijaySettings(projects_dir=tmp_path / "projects")
@@ -774,6 +775,7 @@ def test_streaming_over_20min_true_peak_and_master_and_export(tmp_path: Path) ->
             p.unlink(missing_ok=True)
 
 
+@pytest.mark.slow
 def test_m4_mix_timeline_cue_parity_priority2_priority3_and_sanitization(tmp_path: Path) -> None:
     from dijay.mixer.engine import render_full_mix
     from tests.e2e import synth_audio

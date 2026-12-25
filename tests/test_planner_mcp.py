@@ -504,6 +504,7 @@ def test_sequencer_single_track_and_keep_outliers_bridgeable(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_dijay_mcp_json_and_all_9_tools_stdio(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -635,6 +636,7 @@ def test_dijay_mcp_json_and_all_9_tools_stdio(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_cli_analyze_plan_preview_render_flags_and_clean_errors(tmp_path: Path) -> None:
     runner = CliRunner()
     help_res = runner.invoke(cli_app, ["--help"])
@@ -873,6 +875,7 @@ def test_leading_silence_no_phantom_beats_and_onset_preservation(tmp_path: Path)
     assert 0.080 <= st110["beats"][0] <= 0.140
 
 
+@pytest.mark.slow
 def test_mcp_render_master_mp3_and_corrupt_project_json_clean_errors(tmp_path: Path) -> None:
     """dijay_render_master(mp3=True) exports MP3 cleanly and corrupt project.json returns isError=True."""
     projects_dir = tmp_path / "projects"
