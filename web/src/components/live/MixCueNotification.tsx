@@ -4,6 +4,8 @@ import { useI18n } from '../../i18n';
 import type { TranslationKey } from '../../i18n/translations';
 import {
   BASE_TRANSITION_LABELS,
+  resolveCrossfaderWindowSec,
+  resolveSwapSec,
   type FxPadKey,
   type LiveDeckState,
 } from '../../live/choreography';
@@ -166,18 +168,108 @@ function buildActionCues(
 ): DjActionCue[] {
   const cues: DjActionCue[] = [];
   const inAccent = tr.to_deck === 'A' ? 'cyan' : 'fuchsia';
+  const span = Math.max(0.25, tr.end_sec - tr.start_sec);
+  const swapSec = resolveSwapSec(tr);
+  const swapProgress = Math.max(0, Math.min(1, (swapSec - tr.start_sec) / span));
+  const entryMode = tr.track_b_entry_mode ?? 'transition_start';
+  const isAtSwap = entryMode !== 'transition_start';
+  const hasCustomXf = Boolean(
+    (tr.crossfader_speed && tr.crossfader_speed !== 'auto') ||
+      (tr.crossfader_curve && tr.crossfader_curve !== 'auto') ||
+      tr.crossfader_beats != null,
+  );
+  const xfWin = resolveCrossfaderWindowSec(tr, swapSec);
+  const xfStartProg = Math.max(0, Math.min(1, (xfWin.xfStartSec - tr.start_sec) / span));
+  const xfEndProg = Math.max(xfStartProg, Math.min(1, (xfWin.xfEndSec - tr.start_sec) / span));
 
-  // 1. Platter / Deck sync cue
-  cues.push({
-    id: 'platter_sync',
-    title: t('cue.platterTitle', { deck: tr.to_deck, bpm: tr.target_bpm.toFixed(0) }),
-    detail: isLive ? t('cue.platterDetailLive') : t('cue.platterDetailPrep'),
-    iconType: 'jog_spin',
-    accent: inAccent,
-    phase: isLive ? (progress < 0.35 ? 'now' : 'done') : 'prepare',
-  });
+  // 1. Platter / Deck sync / R2 Entry cue
+  if (isAtSwap) {
+    const bEntered = isLive && progress >= swapProgress;
+    if (!bEntered) {
+      cues.push({
+        id: 'platter_sync',
+        title: t('cue.cueHoldTitle', { deck: tr.to_deck, bpm: tr.target_bpm.toFixed(0) }),
+        detail:
+          entryMode === 'start_zero_at_swap'
+            ? t('cue.cueHoldDetailZero')
+            : t('cue.cueHoldDetailCueIn', { bar: tr.cue_in_bar ?? 1 }),
+        iconType: 'jog_brake',
+        accent: 'amber',
+        phase: isLive ? 'now' : 'prepare',
+      });
+    } else {
+      cues.push({
+        id: 'platter_sync',
+        title: t('cue.launchAtSwapTitle', { deck: tr.to_deck }),
+        detail:
+          entryMode === 'start_zero_at_swap'
+            ? t('cue.launchAtSwapDetailZero')
+            : t('cue.launchAtSwapDetailCueIn', { bar: tr.cue_in_bar ?? 1 }),
+        iconType: 'jog_spin',
+        accent: inAccent,
+        phase: progress <= Math.min(1, swapProgress + 0.28) ? 'now' : 'done',
+      });
+    }
+  } else {
+    cues.push({
+      id: 'platter_sync',
+      title: t('cue.platterTitle', { deck: tr.to_deck, bpm: tr.target_bpm.toFixed(0) }),
+      detail: isLive ? t('cue.platterDetailLive') : t('cue.platterDetailPrep'),
+      iconType: 'jog_spin',
+      accent: inAccent,
+      phase: isLive ? (progress < 0.35 ? 'now' : 'done') : 'prepare',
+    });
+  }
 
-  // 2. Base transition gesture
+  // 2. Base transition & R3 crossfader gesture
+  const swapLo = Math.max(0, swapProgress - 0.15);
+  const swapHi = Math.min(1, swapProgress + 0.2);
+
+  if (hasCustomXf) {
+    const curveLabel = t(`deck.xfCurve.${xfWin.resolvedCurve}` as TranslationKey);
+    const xfPhase: DjActionCue['phase'] = isLive
+      ? progress >= Math.max(0, xfStartProg - 0.06) && progress <= Math.min(1, xfEndProg + 0.1)
+        ? 'now'
+        : progress > xfEndProg + 0.1
+          ? 'done'
+          : 'prepare'
+      : 'prepare';
+
+    let xfTitle = t('cue.xfMediumTitle', { to: tr.to_deck });
+    let xfDetail = t('cue.xfMediumDetail', {
+      beats: String(tr.crossfader_beats ?? 8),
+      curve: curveLabel,
+    });
+    let xfAccent: DjActionCue['accent'] = 'cyan';
+
+    if (xfWin.effSpeed === 'slow') {
+      xfTitle = t('cue.xfSlowTitle', { to: tr.to_deck });
+      xfDetail = t('cue.xfSlowDetail', { curve: curveLabel });
+      xfAccent = 'cyan';
+    } else if (xfWin.effSpeed === 'fast') {
+      xfTitle = t('cue.xfFastTitle', { to: tr.to_deck });
+      xfDetail = t('cue.xfFastDetail', { curve: curveLabel });
+      xfAccent = 'amber';
+    } else if (xfWin.effSpeed === 'slam') {
+      xfTitle = t('cue.xfSlamTitle', { to: tr.to_deck });
+      xfDetail = t('cue.xfSlamDetail', { curve: curveLabel });
+      xfAccent = 'rose';
+    } else if (xfWin.effSpeed === 'instant') {
+      xfTitle = t('cue.xfInstantTitle', { to: tr.to_deck });
+      xfDetail = t('cue.xfInstantDetail', { curve: curveLabel });
+      xfAccent = 'rose';
+    }
+
+    cues.push({
+      id: 'xf_motion',
+      title: xfTitle,
+      detail: xfDetail,
+      iconType: 'fader_slide',
+      accent: xfAccent,
+      phase: xfPhase,
+    });
+  }
+
   switch (tr.base_transition) {
     case 'bass_swap':
     case 'virtual_extended_mix':
@@ -187,18 +279,20 @@ function buildActionCues(
         detail: t('cue.bassSwapDetail', { from: tr.from_deck, to: tr.to_deck }),
         iconType: 'knob_twist',
         accent: 'amber',
-        phase: isLive ? (progress >= 0.35 && progress <= 0.7 ? 'now' : progress > 0.7 ? 'done' : 'prepare') : 'prepare',
+        phase: isLive ? (progress >= swapLo && progress <= swapHi ? 'now' : progress > swapHi ? 'done' : 'prepare') : 'prepare',
       });
       break;
     case 'drop_cut':
-      cues.push({
-        id: 'base_drop_cut',
-        title: t('cue.dropCutTitle', { to: tr.to_deck }),
-        detail: t('cue.dropCutDetail'),
-        iconType: 'fader_slide',
-        accent: 'rose',
-        phase: isLive ? (progress >= 0.7 ? 'now' : 'prepare') : 'prepare',
-      });
+      if (!hasCustomXf) {
+        cues.push({
+          id: 'base_drop_cut',
+          title: t('cue.dropCutTitle', { to: tr.to_deck }),
+          detail: t('cue.dropCutDetail'),
+          iconType: 'fader_slide',
+          accent: 'rose',
+          phase: isLive ? (progress >= 0.7 ? 'now' : 'prepare') : 'prepare',
+        });
+      }
       break;
     case 'vocal_bridge_mashup':
       cues.push({
@@ -211,14 +305,16 @@ function buildActionCues(
       });
       break;
     case 'drop_to_breakdown':
-      cues.push({
-        id: 'base_breakdown',
-        title: t('cue.breakdownTitle', { to: tr.to_deck }),
-        detail: t('cue.breakdownDetail'),
-        iconType: 'fader_slide',
-        accent: 'cyan',
-        phase: isLive ? (progress >= 0.25 && progress <= 0.85 ? 'now' : progress > 0.85 ? 'done' : 'prepare') : 'prepare',
-      });
+      if (!hasCustomXf) {
+        cues.push({
+          id: 'base_breakdown',
+          title: t('cue.breakdownTitle', { to: tr.to_deck }),
+          detail: t('cue.breakdownDetail'),
+          iconType: 'fader_slide',
+          accent: 'cyan',
+          phase: isLive ? (progress >= 0.25 && progress <= 0.85 ? 'now' : progress > 0.85 ? 'done' : 'prepare') : 'prepare',
+        });
+      }
       break;
   }
 
@@ -425,7 +521,7 @@ function buildActionCues(
       ? ev.wav_path.split('/').pop() || 'CUSTOM WAV'
       : ev.sound.replace(/_/g, ' ').toUpperCase();
     const anchor = ev.anchor || 'transition_end';
-    const triggerPct = anchor === 'transition_start' ? 0.05 : anchor === 'swap' ? 0.5 : 0.85;
+    const triggerPct = anchor === 'transition_start' ? 0.05 : anchor === 'swap' ? swapProgress : 0.85;
     cues.push({
       id: `sampler_${sIdx}`,
       title: t('cue.samplerTitle', { sound: soundLabel }),

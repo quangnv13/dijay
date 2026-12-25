@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Disc3,
+  ExternalLink,
   FastForward,
   FolderOpen,
   Maximize2,
   Minimize2,
+  Monitor,
   Pause,
   Play,
   Radio,
@@ -15,6 +17,7 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  Zap,
 } from 'lucide-react';
 import { getLiveDeck } from '../api/client';
 import {
@@ -38,6 +41,12 @@ import {
   type LiveDeckState,
   type SamplerPadKey,
 } from '../live/choreography';
+import { STAGE_PALETTES } from '../stage/palettes';
+import { StageSyncClient } from '../stage/sync';
+import {
+  STAGE_STYLE_LIST,
+  type StageConfig,
+} from '../stage/types';
 import type { LiveDeckPayload } from '../types/dijay';
 
 interface Props {
@@ -81,12 +90,22 @@ export const LiveDeckPage: React.FC<Props> = ({
   const [muted, setMuted] = useState(false);
   const [visMode, setVisMode] = useState<VisualizerMode>('nebula');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [stageRemoteOpen, setStageRemoteOpen] = useState(false);
+  const [stageRemoteState, setStageRemoteState] = useState<Partial<StageConfig>>({
+    style: 'triple_rings',
+    paletteId: 'cyber_neon',
+    blackout: false,
+    showCalibration: false,
+  });
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
+  const stageFftRef = useRef<number[]>(new Array<number>(64).fill(0));
+  const stageSyncRef = useRef<StageSyncClient | null>(null);
+  const stageSeqRef = useRef<number>(0);
 
   const payloadRef = useRef<LiveDeckPayload | null>(null);
   const isPlayingRef = useRef<boolean>(false);
@@ -117,6 +136,28 @@ export const LiveDeckPage: React.FC<Props> = ({
   useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
+
+  // Connect to backend Stage WebSocket Hub as "deck" publisher
+  useEffect(() => {
+    const client = new StageSyncClient(projectName, 'deck', {
+      onStageState: (st) => {
+        setStageRemoteState((prev) => ({ ...prev, ...st.config }));
+      },
+    });
+    stageSyncRef.current = client;
+    return () => {
+      client.close();
+      stageSyncRef.current = null;
+    };
+  }, [projectName]);
+
+  const sendStagePatch = useCallback(
+    (patch: Partial<StageConfig>) => {
+      setStageRemoteState((prev) => ({ ...prev, ...patch }));
+      stageSyncRef.current?.sendCommand({ project: projectName, patch });
+    },
+    [projectName],
+  );
 
   // Fetch live deck telemetry
   useEffect(() => {
@@ -206,10 +247,11 @@ export const LiveDeckPage: React.FC<Props> = ({
     }
   }, [volume, muted]);
 
-  // 60fps Choreography + Throttled React UI update (~18Hz)
+  // 60fps Choreography + Throttled React UI update (~18Hz) + Real-Time Stage Telemetry (~33Hz)
   useEffect(() => {
     let rafId = 0;
     let lastUiUpdate = 0;
+    let lastStagePush = 0;
     let lastTs = performance.now();
 
     const loop = (now: number) => {
@@ -255,11 +297,45 @@ export const LiveDeckPage: React.FC<Props> = ({
         setCurrentTime(t);
         setDeckState(nextState);
       }
+
+      // Stream live audio & beat telemetry to backend Stage WebSocket Hub (~33fps)
+      if (now - lastStagePush >= 30 && stageSyncRef.current) {
+        lastStagePush = now;
+        const m = metricsRef.current;
+        const primaryDeck =
+          nextState.deckA.levelWeight >= nextState.deckB.levelWeight
+            ? nextState.deckA
+            : nextState.deckB;
+        stageSeqRef.current += 1;
+        stageSyncRef.current.sendTelemetry({
+          type: 'telemetry',
+          seq: stageSeqRef.current,
+          ts: Date.now(),
+          project: projectName,
+          isPlaying: isPlayingRef.current,
+          bpm: nextState.masterBpm || primaryDeck.track?.bpm || 136,
+          beatPhase: nextState.beatPhase,
+          beatIndex: nextState.beatIndex,
+          barNumber: nextState.barNumber,
+          bass: m.bass,
+          mid: m.mid,
+          high: m.high,
+          rms: m.rms,
+          kickFlash: m.kickFlash,
+          transitionIntensity: nextState.transitionMoodIntensity,
+          activeTransition: nextState.activeTransition?.base_transition ?? null,
+          activeFxLabels: nextState.activeFxLabels,
+          activeTrackTitle: primaryDeck.track?.title ?? '',
+          camelot: primaryDeck.track?.camelot ?? null,
+          burstSignal: burstSignalRef.current,
+          bins: stageFftRef.current,
+        });
+      }
     };
 
     rafId = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(rafId);
-  }, []);
+  }, [projectName]);
 
   const togglePlay = useCallback(async () => {
     const audioEl = audioRef.current;
@@ -289,7 +365,13 @@ export const LiveDeckPage: React.FC<Props> = ({
       pendingSeekRef.current = clamped;
     }
     setCurrentTime(clamped);
-    const st = computeLiveDeckState(clamped, payloadRef.current, isPlayingRef.current, manualBoostsRef.current);
+    const st = computeLiveDeckState(
+      clamped,
+      payloadRef.current,
+      isPlayingRef.current,
+      manualBoostsRef.current,
+      manualSamplerBoostsRef.current,
+    );
     deckStateRef.current = st;
     setDeckState(st);
   }, []);
@@ -554,6 +636,133 @@ export const LiveDeckPage: React.FC<Props> = ({
             ))}
           </div>
 
+          {/* Stage LED 3-Screen Projection Launch & Remote Control */}
+          <div className="relative flex items-center">
+            <div className="inline-flex items-center overflow-hidden rounded-lg border border-cyan-500/45 bg-cyan-500/15">
+              <button
+                type="button"
+                onClick={() => setStageRemoteOpen((v) => !v)}
+                title={t('stage.remoteTooltip')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-bold text-cyan-200 transition hover:bg-cyan-500/20"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t('stage.btnStageLed')}</span>
+              </button>
+              <a
+                href={`/${encodeURIComponent(projectName)}/stage`}
+                target="_blank"
+                rel="noreferrer"
+                title={t('stage.openNewWindowTooltip')}
+                className="inline-flex items-center justify-center border-l border-cyan-500/35 px-2 py-1.5 text-cyan-200 transition hover:bg-cyan-500/20"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
+
+            {stageRemoteOpen && (
+              <div className="absolute right-0 top-10 z-50 w-72 rounded-2xl border border-zinc-700 bg-zinc-950/95 p-3 text-xs shadow-2xl backdrop-blur-xl">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-black uppercase tracking-wider text-cyan-300">
+                    {t('stage.remoteTitle')}
+                  </span>
+                  <a
+                    href={`/${encodeURIComponent(projectName)}/stage`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[10px] font-bold text-fuchsia-300 hover:underline"
+                  >
+                    {t('stage.openStageLink')}
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1">
+                  {STAGE_STYLE_LIST.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => sendStagePatch({ style: st.id })}
+                      className={`rounded-lg border px-2 py-1 text-left text-[10px] font-bold transition ${
+                        stageRemoteState.style === st.id
+                          ? 'border-fuchsia-400 bg-fuchsia-500/25 text-fuchsia-100'
+                          : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {t(`stage.style.${st.id}` as never)}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap gap-1">
+                  {STAGE_PALETTES.filter((p) => p.id !== 'custom').map((pal) => (
+                    <button
+                      key={pal.id}
+                      type="button"
+                      onClick={() => sendStagePatch({ paletteId: pal.id })}
+                      title={t(`stage.palette.${pal.id}` as never)}
+                      className={`flex items-center gap-0.5 rounded-full border px-1.5 py-1 transition ${
+                        stageRemoteState.paletteId === pal.id
+                          ? 'border-amber-400 bg-amber-500/20'
+                          : 'border-zinc-800 bg-zinc-900 hover:border-zinc-600'
+                      }`}
+                    >
+                      {pal.swatches.map((c, idx) => (
+                        <span
+                          key={idx}
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: c }}
+                        />
+                      ))}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => sendStagePatch({ blackout: !stageRemoteState.blackout })}
+                    className={`rounded-lg border px-2 py-1 text-[10px] font-bold ${
+                      stageRemoteState.blackout
+                        ? 'border-rose-500 bg-rose-500/25 text-rose-200'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                    }`}
+                  >
+                    {t('stage.btnBlackout')}
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={() =>
+                      stageSyncRef.current?.sendCommand({ project: projectName, strobe: true })
+                    }
+                    onMouseUp={() =>
+                      stageSyncRef.current?.sendCommand({ project: projectName, strobe: false })
+                    }
+                    onMouseLeave={() =>
+                      stageSyncRef.current?.sendCommand({ project: projectName, strobe: false })
+                    }
+                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[10px] font-bold text-amber-200 active:bg-amber-400/25"
+                  >
+                    <Zap className="h-3 w-3" />
+                    {t('stage.btnStrobe')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      sendStagePatch({ showCalibration: !stageRemoteState.showCalibration })
+                    }
+                    className={`rounded-lg border px-2 py-1 text-[10px] font-bold ${
+                      stageRemoteState.showCalibration
+                        ? 'border-cyan-400 bg-cyan-500/25 text-cyan-200'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-300'
+                    }`}
+                  >
+                    {t('stage.btnGrid')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={toggleFullscreen}
@@ -576,6 +785,7 @@ export const LiveDeckPage: React.FC<Props> = ({
           deckStateRef={deckStateRef}
           metricsRef={metricsRef}
           burstSignalRef={burstSignalRef}
+          stageFftRef={stageFftRef}
         />
 
         {/* Subtle HUD Overlay on Visualizer */}
@@ -704,18 +914,29 @@ export const LiveDeckPage: React.FC<Props> = ({
             {payload.transitions.map((tr) => {
               const leftPct = (tr.start_sec / totalDuration) * 100;
               const widthPct = Math.max(0.45, ((tr.end_sec - tr.start_sec) / totalDuration) * 100);
+              const swapPct =
+                typeof tr.swap_sec === 'number' && Number.isFinite(tr.swap_sec)
+                  ? (tr.swap_sec / totalDuration) * 100
+                  : null;
               return (
-                <div
-                  key={`tr-${tr.index}`}
-                  title={t('live.transitionTooltip', {
-                    n: tr.index + 1,
-                    label: BASE_TRANSITION_LABELS[tr.base_transition],
-                    start: formatTime(tr.start_sec),
-                    end: formatTime(tr.end_sec),
-                  })}
-                  className="absolute inset-y-0 bg-amber-400/45 border-x border-amber-300/80"
-                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                />
+                <React.Fragment key={`tr-${tr.index}`}>
+                  <div
+                    title={t('live.transitionTooltip', {
+                      n: tr.index + 1,
+                      label: BASE_TRANSITION_LABELS[tr.base_transition],
+                      start: formatTime(tr.start_sec),
+                      end: formatTime(tr.end_sec),
+                    })}
+                    className="absolute inset-y-0 bg-amber-400/45 border-x border-amber-300/80"
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                  />
+                  {swapPct !== null && (
+                    <div
+                      className="pointer-events-none absolute inset-y-0 w-0.5 bg-amber-200/90"
+                      style={{ left: `${swapPct}%` }}
+                    />
+                  )}
+                </React.Fragment>
               );
             })}
 

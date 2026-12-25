@@ -17,6 +17,8 @@ import {
   listProjects,
   listTracks,
 } from './api/client';
+import { AgentActivityIndicator } from './components/AgentActivityIndicator';
+import { useProjectLiveSync } from './hooks/useProjectLiveSync';
 import { useRoute } from './hooks/useRoute';
 import { LanguageSwitcher, useI18n } from './i18n';
 import type { TranslationKey } from './i18n/translations';
@@ -25,6 +27,7 @@ import { ImportAuditPage } from './pages/ImportAuditPage';
 import { LiveDeckPage } from './pages/LiveDeckPage';
 import { MasterExportPage } from './pages/MasterExportPage';
 import { ProjectsPage } from './pages/ProjectsPage';
+import { StageVisualizerPage } from './pages/StageVisualizerPage';
 import { TransitionDeckPage } from './pages/TransitionDeckPage';
 import type { ProjectSummary, TrackView } from './types/dijay';
 
@@ -55,7 +58,16 @@ export default function App() {
     pct: number;
   } | null>(null);
 
-  const selectedProject = route.page === 'projects' ? '' : route.slug;
+  const selectedProject =
+    route.page === 'projects'
+      ? ''
+      : route.page === 'stage'
+      ? route.slug ?? ''
+      : route.slug;
+  const liveSync = useProjectLiveSync(
+    selectedProject,
+    route.page === 'studio' && Boolean(selectedProject),
+  );
 
   const refreshProjects = useCallback(async () => {
     setLoadingProjects(true);
@@ -89,6 +101,13 @@ export default function App() {
   useEffect(() => {
     void refreshTracks();
   }, [refreshTracks]);
+
+  useEffect(() => {
+    if (liveSync.scopeRevisions.project > 0) {
+      void refreshTracks();
+      void refreshProjects();
+    }
+  }, [liveSync.scopeRevisions.project, refreshTracks, refreshProjects]);
 
   const handleCreateProjectByName = useCallback(
     async (rawName: string) => {
@@ -194,6 +213,11 @@ export default function App() {
         onBackToProjects={() => navigate({ page: 'projects' })}
       />
     );
+  }
+
+  // Route 4: 3-Screen Auditorium Stage LED Visualizer (`/stage` or `/:slug/stage`)
+  if (route.page === 'stage') {
+    return <StageVisualizerPage projectName={route.slug} />;
   }
 
   // Route 2: Existing 4-Step Studio Workspace (`/:slug`)
@@ -303,6 +327,11 @@ export default function App() {
               </form>
             )}
 
+            <AgentActivityIndicator
+              connected={liveSync.connected}
+              activity={liveSync.activity}
+            />
+
             <LanguageSwitcher />
           </div>
         </div>
@@ -393,9 +422,22 @@ export default function App() {
                 projectName={selectedProject}
                 tracks={tracks}
                 onNextStep={() => setActiveTab('export')}
+                syncRevision={
+                  liveSync.scopeRevisions.plan +
+                  liveSync.scopeRevisions.previews +
+                  liveSync.scopeRevisions.samples
+                }
+                previewsSyncRevision={liveSync.scopeRevisions.previews}
+                agentActivity={liveSync.activity}
+                recentlyUpdatedTransition={liveSync.recentlyUpdatedTransition}
               />
             )}
-            {activeTab === 'export' && <MasterExportPage projectName={selectedProject} />}
+            {activeTab === 'export' && (
+              <MasterExportPage
+                projectName={selectedProject}
+                syncRevision={liveSync.scopeRevisions.export}
+              />
+            )}
           </>
         )}
       </main>

@@ -4,6 +4,7 @@ import { useI18n } from '../../i18n';
 import {
   BASE_TRANSITION_LABELS,
   mapOverlayToPadKey,
+  resolveCrossfaderWindowSec,
   type FxPadKey,
   type FxPadRuntime,
   type LiveDeckState,
@@ -182,6 +183,26 @@ export const DjMixerCenter: React.FC<Props> = ({
 
   const activeTr = deckState.activeTransition;
   const xfPercent = ((deckState.crossfader + 1) * 0.5) * 100;
+  const activeEntryAtSwap = Boolean(
+    activeTr?.track_b_entry_mode && activeTr.track_b_entry_mode !== 'transition_start',
+  );
+  const activeXfInfo = activeTr ? resolveCrossfaderWindowSec(activeTr) : null;
+  const hasCustomXf = Boolean(
+    activeTr &&
+      ((activeTr.crossfader_speed && activeTr.crossfader_speed !== 'auto') ||
+        (activeTr.crossfader_curve && activeTr.crossfader_curve !== 'auto') ||
+        activeTr.crossfader_beats != null),
+  );
+  const isSnapCrossfader = Boolean(
+    activeTr &&
+      (activeTr.crossfader_speed === 'instant' ||
+        activeTr.crossfader_speed === 'slam' ||
+        activeTr.crossfader_curve === 'sharp_cut' ||
+        activeTr.crossfader_curve === 'fast_slam' ||
+        (activeTr.base_transition === 'drop_cut' &&
+          (!activeTr.crossfader_speed || activeTr.crossfader_speed === 'auto'))),
+  );
+  const isSnapFader = isSnapCrossfader || activeEntryAtSwap || hasCustomXf;
 
   // Highlight upcoming FX pads when approaching a transition (<= 15s)
   const upcomingPadKeys = new Set<FxPadKey>();
@@ -235,11 +256,18 @@ export const DjMixerCenter: React.FC<Props> = ({
           </div>
 
           {activeTr ? (
-            <span className="inline-flex items-center gap-1 rounded-md bg-fuchsia-500/30 px-2 py-0.5 text-[10px] font-black tracking-wider text-fuchsia-100">
-              <Zap className="h-3 w-3 text-amber-300" />
-              {BASE_TRANSITION_LABELS[activeTr.base_transition] || activeTr.base_transition} •{' '}
-              {Math.round(deckState.transitionProgress * 100)}%
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-1">
+              {activeEntryAtSwap && (
+                <span className="rounded bg-amber-500/25 px-1.5 py-0.5 text-[9px] font-black tracking-wider text-amber-200 ring-1 ring-amber-400/40">
+                  {t('live.atSwapBadge')}
+                </span>
+              )}
+              <span className="inline-flex items-center gap-1 rounded-md bg-fuchsia-500/30 px-2 py-0.5 text-[10px] font-black tracking-wider text-fuchsia-100">
+                <Zap className="h-3 w-3 text-amber-300" />
+                {BASE_TRANSITION_LABELS[activeTr.base_transition] || activeTr.base_transition} •{' '}
+                {Math.round(deckState.transitionProgress * 100)}%
+              </span>
+            </div>
           ) : (
             <span className="font-mono text-[10px] font-semibold text-zinc-400">
               NEXT MIX: <strong className="text-cyan-300">{formatCountdown(deckState.nextTransitionInSec)}</strong>
@@ -284,7 +312,9 @@ export const DjMixerCenter: React.FC<Props> = ({
             <div className="relative h-24 w-5 rounded-md border border-zinc-800 bg-zinc-950/90">
               <div className="absolute inset-y-2 left-1/2 w-0.5 -translate-x-1/2 bg-zinc-700" />
               <div
-                className="absolute left-0.5 right-0.5 h-3.5 rounded-sm border border-cyan-400/70 bg-gradient-to-b from-zinc-200 to-zinc-400 shadow transition-[bottom] duration-75"
+                className={`absolute left-0.5 right-0.5 h-3.5 rounded-sm border border-cyan-400/70 bg-gradient-to-b from-zinc-200 to-zinc-400 shadow transition-[bottom] ${
+                  isSnapFader ? 'duration-0' : 'duration-75'
+                }`}
                 style={{ bottom: `calc(${(deckState.deckA.fader * 78).toFixed(1)}% + 4px)` }}
               />
             </div>
@@ -322,7 +352,9 @@ export const DjMixerCenter: React.FC<Props> = ({
             <div className="relative h-24 w-5 rounded-md border border-zinc-800 bg-zinc-950/90">
               <div className="absolute inset-y-2 left-1/2 w-0.5 -translate-x-1/2 bg-zinc-700" />
               <div
-                className="absolute left-0.5 right-0.5 h-3.5 rounded-sm border border-fuchsia-400/70 bg-gradient-to-b from-zinc-200 to-zinc-400 shadow transition-[bottom] duration-75"
+                className={`absolute left-0.5 right-0.5 h-3.5 rounded-sm border border-fuchsia-400/70 bg-gradient-to-b from-zinc-200 to-zinc-400 shadow transition-[bottom] ${
+                  isSnapFader ? 'duration-0' : 'duration-75'
+                }`}
                 style={{ bottom: `calc(${(deckState.deckB.fader * 78).toFixed(1)}% + 4px)` }}
               />
             </div>
@@ -377,9 +409,16 @@ export const DjMixerCenter: React.FC<Props> = ({
 
       {/* Horizontal Crossfader */}
       <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-3 py-2">
-        <div className="mb-1 flex items-center justify-between text-[9px] font-black tracking-widest">
+        <div className="mb-1 flex items-center justify-between gap-2 text-[9px] font-black tracking-widest">
           <span className="text-cyan-400">DECK A</span>
-          <span className="text-zinc-500">CROSSFADER</span>
+          <span className="flex items-center gap-1.5 text-zinc-500">
+            <span>CROSSFADER</span>
+            {activeTr && activeXfInfo && hasCustomXf && (
+              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[8px] font-bold tracking-normal text-amber-300">
+                {activeXfInfo.effSpeed.toUpperCase()} / {activeXfInfo.resolvedCurve.replace('_', ' ').toUpperCase()}
+              </span>
+            )}
+          </span>
           <span className="text-fuchsia-400">DECK B</span>
         </div>
         <div className="relative h-6 flex items-center">
@@ -389,7 +428,9 @@ export const DjMixerCenter: React.FC<Props> = ({
           <div className="pointer-events-none absolute left-1/2 top-1 bottom-1 w-0.5 -translate-x-1/2 bg-zinc-600" />
           {/* Handle */}
           <div
-            className="absolute top-0.5 bottom-0.5 w-5 -translate-x-1/2 rounded border border-zinc-300 bg-gradient-to-b from-zinc-100 via-zinc-300 to-zinc-500 shadow-[0_0_12px_rgba(255,255,255,0.35)] transition-[left] duration-75"
+            className={`absolute top-0.5 bottom-0.5 w-5 -translate-x-1/2 rounded border border-zinc-300 bg-gradient-to-b from-zinc-100 via-zinc-300 to-zinc-500 shadow-[0_0_12px_rgba(255,255,255,0.35)] transition-[left] ${
+              isSnapCrossfader ? 'duration-0' : 'duration-75'
+            }`}
             style={{ left: `${Math.max(4, Math.min(96, xfPercent)).toFixed(1)}%` }}
           >
             <div className="mx-auto mt-1 h-3 w-0.5 rounded-full bg-zinc-900" />

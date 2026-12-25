@@ -28,6 +28,7 @@ from dijay.mixer.fx import (
     butter_hpf_f64,
     cosine_curves,
     cosine_fade_curve,
+    crossfader_curves,
     equal_power_curves,
     generate_impact_downlifter,
     generate_pitched_snare_roll,
@@ -44,10 +45,13 @@ from dijay.mixer.stretch import (
 )
 from dijay.models import (
     BaseTransitionType,
+    CrossfaderCurve,
+    CrossfaderSpeed,
     FxOverlaySpec,
     FxOverlayType,
     SamplerAnchor,
     SamplerEventSpec,
+    TrackBEntryMode,
     TransitionSpec,
 )
 
@@ -137,6 +141,9 @@ class TransitionRenderResult:
     beat_align_bus_a: np.ndarray | None = None
     drums_a: np.ndarray | None = None
     drums_b: np.ndarray | None = None
+    xf_start_sample: int | None = None
+    xf_end_sample: int | None = None
+    resolved_crossfader_curve: str | None = None
 
     @property
     def audio(self) -> np.ndarray:
@@ -155,6 +162,120 @@ def sub_cut_hpf(
 ) -> np.ndarray:
     """6th-order float64 Butterworth HPF at 180 Hz (>40 dB <120 Hz attenuation)."""
     return butter_hpf_f64(audio, cutoff_hz=fc_hz, sr=sr, order=order)
+
+
+def compute_transition_grid(
+    target_bpm: float,
+    transition_bars: int,
+    sr: int = DEFAULT_SR,
+) -> tuple[int, int, list[int], list[int]]:
+    """Compute `(overlap_n, beat_n, beat_samples, downbeat_samples)` deterministically."""
+    bpm = float(target_bpm)
+    if bpm <= 0.0:
+        raise ValueError(f"target_bpm must be > 0, got {target_bpm}")
+    bars = int(transition_bars)
+    if bars < 1:
+        raise ValueError(f"transition_bars must be >= 1, got {transition_bars}")
+    beat_sec = 60.0 / bpm
+    beat_n = max(16, int(round(beat_sec * sr)))
+    total_beats = bars * 4
+    overlap_n = max(64, int(round(total_beats * beat_sec * sr)))
+    beat_samples = [
+        min(overlap_n - 1, int(round(k * beat_sec * sr))) for k in range(total_beats)
+    ]
+    downbeat_samples = [beat_samples[k] for k in range(0, len(beat_samples), 4)]
+    return overlap_n, beat_n, beat_samples, downbeat_samples
+
+
+def compute_swap_sample(overlap_n: int, downbeat_samples: list[int] | None) -> int:
+    """Compute the exact transition swap sample clamped to `[32, overlap_n - 32]`."""
+    if overlap_n <= 64:
+        return max(1, overlap_n // 2)
+    swap_sample = (
+        downbeat_samples[len(downbeat_samples) // 2]
+        if downbeat_samples is not None and len(downbeat_samples) >= 2
+        else overlap_n // 2
+    )
+    return max(32, min(overlap_n - 32, int(swap_sample)))
+
+
+def resolve_crossfader_window(
+    overlap_n: int,
+    swap_sample: int,
+    beat_n: int,
+    fade_n: int,
+    curve: CrossfaderCurve,
+    speed: CrossfaderSpeed,
+    crossfader_beats: float | None,
+) -> tuple[int, int, CrossfaderCurve]:
+    """
+    Resolve `(xf_start_sample, xf_end_sample, resolved_curve)` within `[0, overlap_n]`.
+    """
+    if overlap_n <= 2:
+        return 0, max(1, overlap_n), CrossfaderCurve.EQUAL_POWER
+
+    sw = max(1, min(overlap_n - 1, int(swap_sample)))
+
+    if speed != CrossfaderSpeed.AUTO:
+        eff_speed = speed
+    elif crossfader_beats is not None:
+        eff_speed = CrossfaderSpeed.MEDIUM
+    elif curve == CrossfaderCurve.SHARP_CUT:
+        eff_speed = CrossfaderSpeed.INSTANT
+    elif curve == CrossfaderCurve.FAST_SLAM:
+        eff_speed = CrossfaderSpeed.SLAM
+    elif curve == CrossfaderCurve.SMOOTH_COSINE:
+        eff_speed = CrossfaderSpeed.SLOW
+    elif curve != CrossfaderCurve.AUTO:
+        eff_speed = CrossfaderSpeed.MEDIUM
+    else:
+        eff_speed = CrossfaderSpeed.SLOW
+
+    if curve != CrossfaderCurve.AUTO:
+        resolved_curve = curve
+    elif eff_speed in (CrossfaderSpeed.SLOW, CrossfaderSpeed.MEDIUM):
+        resolved_curve = CrossfaderCurve.EQUAL_POWER
+    elif eff_speed in (CrossfaderSpeed.FAST, CrossfaderSpeed.SLAM):
+        resolved_curve = CrossfaderCurve.FAST_SLAM
+    elif eff_speed == CrossfaderSpeed.INSTANT:
+        resolved_curve = CrossfaderCurve.SHARP_CUT
+    else:
+        resolved_curve = CrossfaderCurve.EQUAL_POWER
+
+    if crossfader_beats is not None:
+        win = max(min(overlap_n, 64), min(overlap_n, int(round(float(crossfader_beats) * beat_n))))
+        if eff_speed in (CrossfaderSpeed.SLAM, CrossfaderSpeed.INSTANT) and win <= sw:
+            xf_end = sw
+            xf_start = max(0, xf_end - win)
+        else:
+            xf_start = max(0, min(overlap_n - win, sw - win // 2))
+            xf_end = min(overlap_n, xf_start + win)
+    elif eff_speed == CrossfaderSpeed.SLOW:
+        xf_start, xf_end = 0, overlap_n
+    elif eff_speed == CrossfaderSpeed.MEDIUM:
+        win = min(overlap_n, max(2, 8 * beat_n))
+        xf_start = max(0, min(overlap_n - win, sw - win // 2))
+        xf_end = xf_start + win
+    elif eff_speed == CrossfaderSpeed.FAST:
+        win = min(overlap_n, max(2, 2 * beat_n))
+        xf_start = max(0, min(overlap_n - win, sw - win // 2))
+        xf_end = xf_start + win
+    elif eff_speed == CrossfaderSpeed.SLAM:
+        win = min(sw, max(min(sw, 4 * fade_n), int(round(0.5 * beat_n))))
+        xf_start = max(0, sw - win)
+        xf_end = sw
+    elif eff_speed == CrossfaderSpeed.INSTANT:
+        win = min(sw, max(min(sw, 64), int(round(1.5 * fade_n))))
+        xf_start = max(0, sw - win)
+        xf_end = sw
+    else:
+        xf_start, xf_end = 0, overlap_n
+
+    if xf_end <= xf_start:
+        xf_start = max(0, min(overlap_n - 2, xf_start))
+        xf_end = min(overlap_n, xf_start + 2)
+
+    return int(xf_start), int(xf_end), resolved_curve
 
 
 def _fit_stems_length(stems: StemSet, target_len: int, sr: int, fade_short: bool = True) -> StemSet:
@@ -249,10 +370,9 @@ def render_transition(
     if len_a <= 0 or len_b <= 0:
         raise ValueError(f"Stems must have non-zero length (> 0), got track_a={len_a}, track_b={len_b}")
 
-    beat_sec = 60.0 / target_bpm
-    beat_n = max(16, int(round(beat_sec * sr)))
-    total_beats = spec.transition_bars * 4
-    overlap_n = max(64, int(round(total_beats * beat_sec * sr)))
+    overlap_n, beat_n, beat_samples, downbeat_samples = compute_transition_grid(
+        target_bpm, int(spec.transition_bars), sr=sr
+    )
 
     if not already_stretched and bpm_a is not None and bpm_b is not None:
         _, wa = validate_bpm_stretch(bpm_a, target_bpm, settings=cfg)
@@ -276,22 +396,45 @@ def render_transition(
     sa = _fit_stems_length(sa, overlap_n, sr=sr, fade_short=True)
     sb = _fit_stems_length(sb, overlap_n, sr=sr, fade_short=True)
 
-    beat_samples = [
-        min(overlap_n - 1, int(round(k * beat_sec * sr))) for k in range(total_beats)
-    ]
-    downbeat_samples = [beat_samples[k] for k in range(0, len(beat_samples), 4)]
-    swap_sample = (
-        downbeat_samples[len(downbeat_samples) // 2]
-        if len(downbeat_samples) >= 2
-        else overlap_n // 2
-    )
-    swap_sample = max(32, min(overlap_n - 32, swap_sample))
+    swap_sample = compute_swap_sample(overlap_n, downbeat_samples)
 
     fade_n = min(
         max(16, int(round(fade_ms * sr / 1000.0))),
         max(16, swap_sample // 3),
         max(16, (overlap_n - swap_sample) // 3),
     )
+
+    entry_mode = spec.track_b_entry_mode
+    is_at_swap = entry_mode != TrackBEntryMode.AT_TRANSITION_START
+    is_legacy_xf = (
+        spec.crossfader_curve == CrossfaderCurve.AUTO
+        and spec.crossfader_speed == CrossfaderSpeed.AUTO
+        and spec.crossfader_beats is None
+    )
+
+    xf_start: int | None = None
+    xf_end: int | None = None
+    resolved_cf_curve_str: str | None = None
+    env_a_xf: np.ndarray | None = None
+    env_b_xf: np.ndarray | None = None
+    if not is_legacy_xf:
+        xf_start, xf_end, resolved_cf_curve = resolve_crossfader_window(
+            overlap_n=overlap_n,
+            swap_sample=swap_sample,
+            beat_n=beat_n,
+            fade_n=fade_n,
+            curve=spec.crossfader_curve,
+            speed=spec.crossfader_speed,
+            crossfader_beats=spec.crossfader_beats,
+        )
+        resolved_cf_curve_str = resolved_cf_curve.value
+        cf_out, cf_in = crossfader_curves(max(2, xf_end - xf_start), resolved_cf_curve)
+        env_a_xf = np.zeros(overlap_n, dtype=np.float32)
+        env_a_xf[:xf_start] = 1.0
+        env_a_xf[xf_start:xf_end] = cf_out
+        env_b_xf = np.zeros(overlap_n, dtype=np.float32)
+        env_b_xf[xf_start:xf_end] = cf_in
+        env_b_xf[xf_end:] = 1.0
 
     fx_types = [fx.fx_type for fx in spec.fx_overlays]
     fx_map: dict[FxOverlayType, FxOverlaySpec] = {fx.fx_type: fx for fx in spec.fx_overlays}
@@ -404,9 +547,13 @@ def render_transition(
         wash_beats = float(fx_spec.params.get("wash_beats", min(4.0, swap_sample / float(beat_n))))
         wash_n = min(swap_sample, max(16, int(round(wash_beats * beat_n))))
         w0 = swap_sample - wash_n
-        cut_at_swap = spec.base_transition in (
-            BaseTransitionType.DROP_CUT,
-            BaseTransitionType.DROP_TO_BREAKDOWN,
+        cut_at_swap = (
+            spec.base_transition
+            in (
+                BaseTransitionType.DROP_CUT,
+                BaseTransitionType.DROP_TO_BREAKDOWN,
+            )
+            or (xf_end is not None and xf_end <= swap_sample)
         )
         for is_other in (True, False):
             arr = a_other if is_other else a_vocals
@@ -436,9 +583,13 @@ def render_transition(
     if FxOverlayType.FILTER_SWEEP in fx_map:
         fx_spec = fx_map[FxOverlayType.FILTER_SWEEP]
         direction = fx_spec.params.get("direction", "hpf_up")
-        is_pre_swap = spec.base_transition in (
-            BaseTransitionType.DROP_CUT,
-            BaseTransitionType.DROP_TO_BREAKDOWN,
+        is_pre_swap = (
+            spec.base_transition
+            in (
+                BaseTransitionType.DROP_CUT,
+                BaseTransitionType.DROP_TO_BREAKDOWN,
+            )
+            or (xf_end is not None and xf_end <= swap_sample)
         )
         if is_pre_swap:
             s0 = max(0, swap_sample - min(swap_sample, 4 * beat_n))
@@ -462,6 +613,7 @@ def render_transition(
                     spec.base_transition == BaseTransitionType.DROP_TO_BREAKDOWN
                     and name == "other"
                     and overlap_n > swap_sample
+                    and not (xf_end is not None and xf_end <= swap_sample)
                 ):
                     btype, def_s, def_e = sweep_defaults.get(direction, ("high", 30.0, 2200.0))
                     raw_f0 = fx_spec.params.get("fc_start")
@@ -705,10 +857,26 @@ def render_transition(
         if sw_len > 1:
             env_b_do[sw_start:sw_end] = env_b_do[sw_start:sw_end] * c_out + 1.0 * c_in
 
-        ba_no_vox = a_do * env_a_do[None, :] + a_bass * env_a_bass[None, :]
-        bb_no_vox = b_do * env_b_do[None, :] + b_bass * env_b_bass[None, :]
-        da_bus = (a_drums_sw * env_a_do[None, :]).astype(np.float32)
-        db_bus = (b_drums_sw * env_b_do[None, :]).astype(np.float32)
+        if env_a_xf is not None and xf_end is not None and xf_end <= swap_sample:
+            env_a_bass_out = np.minimum(env_a_bass, env_a_xf)
+        else:
+            env_a_bass_out = env_a_bass
+        if (
+            not is_at_swap
+            and env_b_xf is not None
+            and xf_end is not None
+            and xf_end <= swap_sample
+        ):
+            env_b_bass_out = np.minimum(env_b_bass, env_b_xf)
+        else:
+            env_b_bass_out = env_b_bass
+        env_a_do_out = env_a_do if env_a_xf is None else env_a_xf
+        env_b_do_out = env_b_do if (is_at_swap or env_b_xf is None) else env_b_xf
+
+        ba_no_vox = a_do * env_a_do_out[None, :] + a_bass * env_a_bass_out[None, :]
+        bb_no_vox = b_do * env_b_do_out[None, :] + b_bass * env_b_bass_out[None, :]
+        da_bus = (a_drums_sw * env_a_do_out[None, :]).astype(np.float32)
+        db_bus = (b_drums_sw * env_b_do_out[None, :]).astype(np.float32)
         return ba_no_vox, bb_no_vox, da_bus, db_bus
 
     base = spec.base_transition
@@ -730,19 +898,28 @@ def render_transition(
         env_vb[v_b_start : v_b_start + vb_fn] = cosine_fade_curve(vb_fn, fade_in=True)
         env_vb[v_b_start + vb_fn :] = 1.0
 
+        if env_a_xf is not None:
+            env_va = np.minimum(env_va, env_a_xf)
+        if env_b_xf is not None and not is_at_swap:
+            env_vb = np.minimum(env_vb, env_b_xf)
+
         vocals_a = a_vocals * env_va[None, :]
         vocals_b = b_vocals * env_vb[None, :]
 
     elif base == BaseTransitionType.DROP_CUT:
-        cut_e = swap_sample
-        cut_s = max(0, cut_e - fade_n)
-        c_out, c_in = cosine_curves(max(2, cut_e - cut_s))
-        env_a = np.zeros(overlap_n, dtype=np.float32)
-        env_a[:cut_s] = 1.0
-        env_a[cut_s:cut_e] = c_out
-        env_b = np.zeros(overlap_n, dtype=np.float32)
-        env_b[cut_s:cut_e] = c_in
-        env_b[cut_e:] = 1.0
+        if env_a_xf is not None and env_b_xf is not None:
+            env_a = env_a_xf
+            env_b = env_b_xf
+        else:
+            cut_e = swap_sample
+            cut_s = max(0, cut_e - fade_n)
+            c_out, c_in = cosine_curves(max(2, cut_e - cut_s))
+            env_a = np.zeros(overlap_n, dtype=np.float32)
+            env_a[:cut_s] = 1.0
+            env_a[cut_s:cut_e] = c_out
+            env_b = np.zeros(overlap_n, dtype=np.float32)
+            env_b[cut_s:cut_e] = c_in
+            env_b[cut_e:] = 1.0
 
         ba_inst = (a_drums + a_bass + a_other) * env_a[None, :]
         bb_inst = (b_drums + b_bass + b_other) * env_b[None, :]
@@ -759,6 +936,8 @@ def render_transition(
         if va_cut > fade_n:
             env_va[: va_cut - fade_n] = 1.0
             env_va[va_cut - fade_n : va_cut] = cosine_fade_curve(fade_n, fade_in=False)
+        if env_a_xf is not None:
+            env_va = np.minimum(env_va, env_a_xf)
         vocals_a = a_vocals * env_va[None, :]
 
         # B vocals strictly muted until the final fade_n of overlap (or last beat)
@@ -767,6 +946,8 @@ def render_transition(
         vb_len = overlap_n - vb_open
         if vb_len > 1:
             env_vb[vb_open:] = cosine_fade_curve(vb_len, fade_in=True)
+        if env_b_xf is not None and not is_at_swap:
+            env_vb = np.minimum(env_vb, env_b_xf)
         vocals_b = b_vocals * env_vb[None, :]
 
     elif base == BaseTransitionType.VOCAL_BRIDGE_MASHUP:
@@ -779,12 +960,16 @@ def render_transition(
         fn_v = min(fade_n, phrase_end)
         if fn_v > 1:
             env_va[phrase_end - fn_v : phrase_end] = cosine_fade_curve(fn_v, fade_in=False)
+        if env_a_xf is not None:
+            env_va = np.minimum(env_va, env_a_xf)
         vocals_a = a_voc_hp * env_va[None, :]
 
         env_vb = np.zeros(overlap_n, dtype=np.float32)
         vb_fn = min(fade_n, max(2, overlap_n - phrase_end))
         env_vb[phrase_end : phrase_end + vb_fn] = cosine_fade_curve(vb_fn, fade_in=True)
         env_vb[phrase_end + vb_fn :] = 1.0
+        if env_b_xf is not None and not is_at_swap:
+            env_vb = np.minimum(env_vb, env_b_xf)
         vocals_b = b_vocals * env_vb[None, :]
 
     elif base == BaseTransitionType.DROP_TO_BREAKDOWN:
@@ -794,11 +979,16 @@ def render_transition(
         env_a_db[:db_fade_start] = 1.0
         if swap_sample > db_fade_start:
             env_a_db[db_fade_start:swap_sample] = cosine_fade_curve(swap_sample - db_fade_start, fade_in=False)
+        if env_a_xf is not None:
+            env_a_db = np.minimum(env_a_db, env_a_xf)
 
-        # Track A other washes out across [swap_sample, overlap_n)
-        ep_out, _ = equal_power_curves(max(2, overlap_n - swap_sample))
-        env_a_other = np.ones(overlap_n, dtype=np.float32)
-        env_a_other[swap_sample:] = ep_out
+        # Track A other washes out across [swap_sample, overlap_n) or crossfader window
+        if env_a_xf is not None:
+            env_a_other = env_a_xf
+        else:
+            ep_out, _ = equal_power_curves(max(2, overlap_n - swap_sample))
+            env_a_other = np.ones(overlap_n, dtype=np.float32)
+            env_a_other[swap_sample:] = ep_out
         ba_inst = (a_drums + a_bass) * env_a_db[None, :] + a_other * env_a_other[None, :]
         drums_a_bus = (a_drums_clean * env_a_db[None, :]).astype(np.float32)
 
@@ -807,18 +997,34 @@ def render_transition(
         env_va[:db_fade_start] = 1.0
         if swap_sample > db_fade_start:
             env_va[db_fade_start:swap_sample] = cosine_fade_curve(swap_sample - db_fade_start, fade_in=False)
+        if env_a_xf is not None:
+            env_va = np.minimum(env_va, env_a_xf)
         vocals_a = a_vocals * env_va[None, :]
 
         # Track B enters in breakdown mode (drums=0, bass=0; other + vocals fade in at swap_sample)
-        env_b = np.zeros(overlap_n, dtype=np.float32)
-        env_b[swap_sample : swap_sample + fade_n] = cosine_fade_curve(fade_n, fade_in=True)
-        env_b[swap_sample + fade_n :] = 1.0
+        if env_b_xf is not None:
+            env_b = env_b_xf
+        else:
+            env_b = np.zeros(overlap_n, dtype=np.float32)
+            env_b[swap_sample : swap_sample + fade_n] = cosine_fade_curve(fade_n, fade_in=True)
+            env_b[swap_sample + fade_n :] = 1.0
         bb_inst = b_other * env_b[None, :]
         drums_b_bus = np.zeros_like(b_drums, dtype=np.float32)
         vocals_b = b_vocals * env_b[None, :]
 
     else:
         raise ValueError(f"Unsupported BaseTransitionType: {base}")
+
+    if is_at_swap:
+        anti_click_n = max(16, min(88, fade_n, max(2, overlap_n - swap_sample)))
+        env_b_entry = np.zeros(overlap_n, dtype=np.float32)
+        env_b_entry[swap_sample : swap_sample + anti_click_n] = cosine_fade_curve(
+            anti_click_n, fade_in=True
+        )
+        env_b_entry[swap_sample + anti_click_n :] = 1.0
+        bb_inst = (b_drums + b_bass + b_other) * env_b_entry[None, :]
+        drums_b_bus = (b_drums * env_b_entry[None, :]).astype(np.float32)
+        vocals_b = b_vocals * env_b_entry[None, :]
 
     bus_a = (ba_inst + vocals_a).astype(np.float32)
     bus_b = (bb_inst + vocals_b).astype(np.float32)
@@ -1247,4 +1453,7 @@ def render_transition(
         beat_align_bus_a=beat_align_bus_a,
         drums_a=np.ascontiguousarray(drums_a_bus, dtype=np.float32),
         drums_b=np.ascontiguousarray(drums_b_bus, dtype=np.float32),
+        xf_start_sample=xf_start,
+        xf_end_sample=xf_end,
+        resolved_crossfader_curve=resolved_cf_curve_str,
     )

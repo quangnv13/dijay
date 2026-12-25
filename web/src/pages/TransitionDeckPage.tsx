@@ -40,7 +40,10 @@ import { WaveformTransitionPlayer } from '../components/WaveformTransitionPlayer
 import { useI18n } from '../i18n';
 import type { TranslationKey } from '../i18n/translations';
 import type {
+  AgentActivityState,
   BaseTransitionType,
+  CrossfaderCurve,
+  CrossfaderSpeed,
   FxOverlaySpec,
   FxOverlayType,
   MixPlan,
@@ -52,6 +55,7 @@ import type {
   SamplerAnchor,
   SamplerEventSpec,
   SamplerSoundType,
+  TrackBEntryMode,
   TrackView,
   TransitionQCResult,
   TransitionSpec,
@@ -62,6 +66,10 @@ interface Props {
   projectName: string;
   tracks: TrackView[];
   onNextStep: () => void;
+  syncRevision?: number;
+  previewsSyncRevision?: number;
+  agentActivity?: AgentActivityState | null;
+  recentlyUpdatedTransition?: number | null;
 }
 
 const BASE_TRANSITIONS: Array<{ value: BaseTransitionType; label: string }> = [
@@ -145,6 +153,30 @@ const SAMPLER_ANCHORS: Array<{ value: SamplerAnchor; labelKey: TranslationKey }>
   { value: 'transition_end', labelKey: 'deck.anchorEnd' },
 ];
 
+const TRACK_B_ENTRY_MODES: Array<{ value: TrackBEntryMode; labelKey: TranslationKey }> = [
+  { value: 'transition_start', labelKey: 'deck.entryTransitionStart' },
+  { value: 'cue_in_at_swap', labelKey: 'deck.entryCueInAtSwap' },
+  { value: 'start_zero_at_swap', labelKey: 'deck.entryStartZeroAtSwap' },
+];
+
+const CROSSFADER_SPEEDS: Array<{ value: CrossfaderSpeed; labelKey: TranslationKey }> = [
+  { value: 'auto', labelKey: 'deck.xfSpeed.auto' },
+  { value: 'slow', labelKey: 'deck.xfSpeed.slow' },
+  { value: 'medium', labelKey: 'deck.xfSpeed.medium' },
+  { value: 'fast', labelKey: 'deck.xfSpeed.fast' },
+  { value: 'slam', labelKey: 'deck.xfSpeed.slam' },
+  { value: 'instant', labelKey: 'deck.xfSpeed.instant' },
+];
+
+const CROSSFADER_CURVES: Array<{ value: CrossfaderCurve; labelKey: TranslationKey }> = [
+  { value: 'auto', labelKey: 'deck.xfCurve.auto' },
+  { value: 'smooth_cosine', labelKey: 'deck.xfCurve.smooth_cosine' },
+  { value: 'equal_power', labelKey: 'deck.xfCurve.equal_power' },
+  { value: 'linear', labelKey: 'deck.xfCurve.linear' },
+  { value: 'fast_slam', labelKey: 'deck.xfCurve.fast_slam' },
+  { value: 'sharp_cut', labelKey: 'deck.xfCurve.sharp_cut' },
+];
+
 function defaultParamsForFx(fxType: FxOverlayType): Record<string, unknown> {
   switch (fxType) {
     case 'pitch_riser':
@@ -200,6 +232,10 @@ interface DraftTransitionEdit {
   cue_out_bar: number;
   cue_in_bar: number;
   transition_bars: number;
+  track_b_entry_mode: TrackBEntryMode;
+  crossfader_curve: CrossfaderCurve;
+  crossfader_speed: CrossfaderSpeed;
+  crossfader_beats: number | null;
 }
 
 function cloneOverlaySpecs(overlays: FxOverlaySpec[] | undefined): FxOverlaySpec[] {
@@ -220,6 +256,10 @@ export const TransitionDeckPage: React.FC<Props> = ({
   projectName,
   tracks,
   onNextStep,
+  syncRevision = 0,
+  previewsSyncRevision = 0,
+  agentActivity = null,
+  recentlyUpdatedTransition = null,
 }) => {
   const { t } = useI18n();
   const [plan, setPlan] = useState<MixPlan | null>(null);
@@ -261,15 +301,22 @@ export const TransitionDeckPage: React.FC<Props> = ({
         cue_out_bar: tr.cue_out_bar,
         cue_in_bar: tr.cue_in_bar,
         transition_bars: tr.transition_bars,
+        track_b_entry_mode: tr.track_b_entry_mode ?? 'transition_start',
+        crossfader_curve: tr.crossfader_curve ?? 'auto',
+        crossfader_speed: tr.crossfader_speed ?? 'auto',
+        crossfader_beats: tr.crossfader_beats ?? null,
       };
     }
     setDrafts(nextDrafts);
     setSetSamplerEvents(cloneSamplerEvents(p.sampler_events));
   };
 
-  const loadDeckData = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
+  const loadDeckData = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = opts?.silent === true;
+    if (!silent) {
+      setLoading(true);
+      setErrorMsg(null);
+    }
     try {
       const [planRes, r3Res, prevRes, sampRes] = await Promise.allSettled([
         getMixPlan(projectName),
@@ -282,7 +329,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
         setPlan(planRes.value);
         setPlannerMode(planRes.value.mode);
         syncDraftsFromPlan(planRes.value);
-      } else {
+      } else if (!silent) {
         setPlan(null);
       }
 
@@ -302,15 +349,39 @@ export const TransitionDeckPage: React.FC<Props> = ({
         setSamples(sampRes.value.samples);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (!silent) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [projectName]);
 
   useEffect(() => {
     void loadDeckData();
   }, [loadDeckData]);
+
+  useEffect(() => {
+    if (syncRevision > 0) {
+      void loadDeckData({ silent: true });
+    }
+  }, [syncRevision, loadDeckData]);
+
+  useEffect(() => {
+    if (previewsSyncRevision > 0) {
+      const now = Date.now();
+      setCacheKeys((prev) => {
+        const next: Record<number, number> = { ...prev };
+        for (const key of Object.keys(previews)) {
+          next[Number(key)] = now;
+        }
+        return next;
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewsSyncRevision]);
 
   useEffect(() => {
     return () => {
@@ -554,6 +625,10 @@ export const TransitionDeckPage: React.FC<Props> = ({
       transition_bars?: number;
       notes?: string;
       director_source?: PlanSource;
+      track_b_entry_mode?: TrackBEntryMode;
+      crossfader_curve?: CrossfaderCurve;
+      crossfader_speed?: CrossfaderSpeed;
+      crossfader_beats?: number | null;
     },
   ) => {
     const draft = drafts[tr.index];
@@ -568,6 +643,13 @@ export const TransitionDeckPage: React.FC<Props> = ({
       cue_out_bar: overridePatch?.cue_out_bar ?? draft.cue_out_bar,
       cue_in_bar: overridePatch?.cue_in_bar ?? draft.cue_in_bar,
       transition_bars: overridePatch?.transition_bars ?? draft.transition_bars,
+      track_b_entry_mode: overridePatch?.track_b_entry_mode ?? draft.track_b_entry_mode,
+      crossfader_curve: overridePatch?.crossfader_curve ?? draft.crossfader_curve,
+      crossfader_speed: overridePatch?.crossfader_speed ?? draft.crossfader_speed,
+      crossfader_beats:
+        overridePatch && 'crossfader_beats' in overridePatch
+          ? (overridePatch.crossfader_beats ?? null)
+          : draft.crossfader_beats,
       ...(overridePatch?.notes !== undefined ? { notes: overridePatch.notes } : {}),
       ...(overridePatch?.director_source !== undefined
         ? { director_source: overridePatch.director_source }
@@ -600,6 +682,10 @@ export const TransitionDeckPage: React.FC<Props> = ({
         cue_out_bar: res.transition.cue_out_bar,
         cue_in_bar: res.transition.cue_in_bar,
         transition_bars: res.transition.transition_bars,
+        track_b_entry_mode: res.transition.track_b_entry_mode ?? 'transition_start',
+        crossfader_curve: res.transition.crossfader_curve ?? 'auto',
+        crossfader_speed: res.transition.crossfader_speed ?? 'auto',
+        crossfader_beats: res.transition.crossfader_beats ?? null,
       });
 
       const job = await renderPreviewJob(projectName, {
@@ -638,6 +724,28 @@ export const TransitionDeckPage: React.FC<Props> = ({
       transition_bars: sugg.transition_bars,
       cue_out_bar: nextCueOut,
       cue_in_bar: sugg.cue_in_bar ?? drafts[tr.index]?.cue_in_bar ?? tr.cue_in_bar,
+      track_b_entry_mode:
+        sugg.track_b_entry_mode ??
+        drafts[tr.index]?.track_b_entry_mode ??
+        tr.track_b_entry_mode ??
+        'transition_start',
+      crossfader_curve:
+        sugg.crossfader_curve ??
+        drafts[tr.index]?.crossfader_curve ??
+        tr.crossfader_curve ??
+        'auto',
+      crossfader_speed:
+        sugg.crossfader_speed ??
+        drafts[tr.index]?.crossfader_speed ??
+        tr.crossfader_speed ??
+        'auto',
+      crossfader_beats:
+        sugg.crossfader_speed != null
+          ? (sugg.crossfader_beats ?? null)
+          : (sugg.crossfader_beats ??
+            drafts[tr.index]?.crossfader_beats ??
+            tr.crossfader_beats ??
+            null),
       notes: `${src === 'agent_director' ? 'AI Director' : 'Auto Preset'} [${sugg.label}]: ${sugg.reason}`,
       director_source: src === 'agent_director' ? 'agent_director' : 'user_manual',
     });
@@ -1647,15 +1755,29 @@ export const TransitionDeckPage: React.FC<Props> = ({
                 cue_out_bar: tr.cue_out_bar,
                 cue_in_bar: tr.cue_in_bar,
                 transition_bars: tr.transition_bars,
+                track_b_entry_mode: tr.track_b_entry_mode ?? 'transition_start',
+                crossfader_curve: tr.crossfader_curve ?? 'auto',
+                crossfader_speed: tr.crossfader_speed ?? 'auto',
+                crossfader_beats: tr.crossfader_beats ?? null,
               };
               const isBusy = busyIndex === tr.index;
+              const isAgentActive =
+                Boolean(agentActivity?.active) && agentActivity?.transition_index === tr.index;
+              const isRecentlySynced =
+                !isAgentActive && recentlyUpdatedTransition === tr.index;
               const warnStretch =
                 Math.abs(tr.bpm_stretch_a_pct) > 5.0 || Math.abs(tr.bpm_stretch_b_pct) > 5.0;
 
               return (
                 <div
                   key={tr.index}
-                  className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 space-y-4"
+                  className={`rounded-2xl border p-5 space-y-4 transition-all duration-300 ${
+                    isAgentActive
+                      ? 'border-cyan-400/70 bg-cyan-950/20 animate-agent-card-active'
+                      : isRecentlySynced
+                        ? 'border-emerald-400/60 bg-emerald-950/15 shadow-lg shadow-emerald-500/10'
+                        : 'border-zinc-800 bg-zinc-900/70'
+                  }`}
                 >
                   {/* Card Header */}
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-3">
@@ -1664,6 +1786,22 @@ export const TransitionDeckPage: React.FC<Props> = ({
                         <span className="rounded-lg bg-cyan-500/20 px-2 py-0.5 text-xs font-bold text-cyan-300">
                           {t('deck.transitionTitle', { n: tr.index + 1, a: tr.index + 1, b: tr.index + 2 })}
                         </span>
+                        {isAgentActive && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-cyan-200">
+                            <span className="flex h-2.5 items-end gap-[2px]" aria-hidden="true">
+                              <span className="h-2 w-[2px] rounded-full bg-cyan-300 animate-agent-eq-1" />
+                              <span className="h-2.5 w-[2px] rounded-full bg-fuchsia-300 animate-agent-eq-2" />
+                              <span className="h-1.5 w-[2px] rounded-full bg-emerald-300 animate-agent-eq-3" />
+                            </span>
+                            {t('sync.cardAgentActive')}
+                          </span>
+                        )}
+                        {isRecentlySynced && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                            <CheckCircle2 className="h-3 w-3" />
+                            {t('sync.updatedBadge')}
+                          </span>
+                        )}
                         {(() => {
                           const tSrc: PlanSource = tr.director_source || 'auto_script';
                           const tBadge = SOURCE_BADGE[tSrc];
@@ -1898,10 +2036,18 @@ export const TransitionDeckPage: React.FC<Props> = ({
                             {styleSuggestions.map((sugg) => {
                               const suggFx = sugg.fx_overlays.map((f) => f.fx_type).join(',');
                               const currFx = tr.fx_overlays.map((f) => f.fx_type).join(',');
+                              const currEntry = tr.track_b_entry_mode ?? 'transition_start';
+                              const currCurve = tr.crossfader_curve ?? 'auto';
+                              const currSpeed = tr.crossfader_speed ?? 'auto';
+                              const currBeats = tr.crossfader_beats ?? null;
                               const isActive =
                                 tr.base_transition === sugg.base_transition &&
                                 tr.transition_bars === sugg.transition_bars &&
-                                currFx === suggFx;
+                                currFx === suggFx &&
+                                (sugg.track_b_entry_mode == null || currEntry === sugg.track_b_entry_mode) &&
+                                (sugg.crossfader_curve == null || currCurve === sugg.crossfader_curve) &&
+                                (sugg.crossfader_speed == null || currSpeed === sugg.crossfader_speed) &&
+                                (sugg.crossfader_speed == null || currBeats === (sugg.crossfader_beats ?? null));
                               const isAgentSugg = sugg.source === 'agent_director';
 
                               const badgeTone =
@@ -2188,16 +2334,36 @@ export const TransitionDeckPage: React.FC<Props> = ({
                       )}
                     </div>
 
-                    {/* Quick Cue, Trim & Length Controls */}
+                    {/* Quick Cue, Trim, Entry Mode & Crossfader Controls */}
                     {(() => {
                       const prevTr = tr.index > 0 ? plan.transitions[tr.index - 1] : null;
+                      const prevMode = prevTr?.track_b_entry_mode ?? 'transition_start';
+                      const prevPostSwap = prevTr
+                        ? prevTr.transition_bars <= 1
+                          ? 1
+                          : prevTr.transition_bars - Math.floor(prevTr.transition_bars / 2)
+                        : 0;
                       const minCueOutBar = prevTr
-                        ? prevTr.cue_in_bar + prevTr.transition_bars
+                        ? prevMode === 'cue_in_at_swap'
+                          ? prevTr.cue_in_bar + prevPostSwap
+                          : prevMode === 'start_zero_at_swap'
+                            ? 1 + prevPostSwap
+                            : prevTr.cue_in_bar + prevTr.transition_bars
                         : 1;
-                      const playBarsA = Math.max(1, draft.cue_out_bar - (prevTr ? prevTr.cue_in_bar : 1));
+                      const prevStartBar = prevTr
+                        ? prevMode === 'start_zero_at_swap'
+                          ? 1
+                          : prevTr.cue_in_bar
+                        : 1;
+                      const playBarsA = Math.max(1, draft.cue_out_bar - prevStartBar);
                       const playSecA = Math.round((playBarsA * 4 * 60) / Math.max(60, tr.target_bpm));
                       const playMinStr = `${Math.floor(playSecA / 60)}:${String(playSecA % 60).padStart(2, '0')}`;
                       const canTrim32 = draft.cue_out_bar - 32 >= minCueOutBar + 16;
+                      const showDropCutWarning =
+                        draft.base_transition === 'drop_cut' &&
+                        (draft.crossfader_speed === 'slow' ||
+                          draft.crossfader_curve === 'linear' ||
+                          draft.crossfader_curve === 'smooth_cosine');
 
                       return (
                         <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-2.5">
@@ -2258,6 +2424,145 @@ export const TransitionDeckPage: React.FC<Props> = ({
                               <Layers className="h-3 w-3" />
                               {t('deck.extOutro')}
                             </button>
+                          </div>
+
+                          {/* Track B Entry at Swap (R2) */}
+                          <div className="border-t border-zinc-800/80 pt-2 space-y-1.5">
+                            <div className="text-xs font-semibold text-zinc-300">
+                              {t('deck.trackBEntryTitle')}
+                            </div>
+                            <div className="grid grid-cols-3 gap-1">
+                              {TRACK_B_ENTRY_MODES.map((opt) => (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  onClick={() =>
+                                    updateDraft(tr.index, { track_b_entry_mode: opt.value })
+                                  }
+                                  className={`rounded-lg px-1.5 py-1 text-[10px] font-medium leading-tight transition ${
+                                    draft.track_b_entry_mode === opt.value
+                                      ? 'bg-amber-400 text-zinc-950 font-semibold'
+                                      : 'border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {t(opt.labelKey)}
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-[10px] leading-snug text-zinc-400">
+                              {draft.track_b_entry_mode === 'cue_in_at_swap'
+                                ? t('deck.trackBEntryHintCueIn', { bar: draft.cue_in_bar })
+                                : draft.track_b_entry_mode === 'start_zero_at_swap'
+                                  ? t('deck.trackBEntryHintZero')
+                                  : t('deck.trackBEntryHintStart')}
+                            </p>
+                          </div>
+
+                          {/* Track B Cue-In Bar (R2) */}
+                          <div className="border-t border-zinc-800/80 pt-2 space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-zinc-300">{t('deck.cueInTitle')}</span>
+                              <span className="font-mono text-emerald-300">
+                                Bar {draft.cue_in_bar}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-7 gap-1">
+                              {[-16, -8, -4, -1, 1, 4, 8].map((delta) => (
+                                <button
+                                  key={delta}
+                                  type="button"
+                                  onClick={() =>
+                                    updateDraft(tr.index, {
+                                      cue_in_bar: Math.max(1, draft.cue_in_bar + delta),
+                                    })
+                                  }
+                                  className="rounded-lg border border-zinc-800 bg-zinc-900 py-1 text-[10px] font-medium text-zinc-200 hover:border-emerald-500/50"
+                                >
+                                  {delta > 0 ? `+${delta}` : `${delta}`}
+                                </button>
+                              ))}
+                            </div>
+                            {draft.track_b_entry_mode === 'start_zero_at_swap' && (
+                              <p className="text-[10px] text-amber-300/90">
+                                {t('deck.cueInZeroOverrideNote')}
+                              </p>
+                            )}
+                          </div>
+
+                          {/* Crossfader Curve & Speed (R3) */}
+                          <div className="border-t border-zinc-800/80 pt-2 space-y-1.5">
+                            <div className="text-xs font-semibold text-zinc-300">
+                              {t('deck.crossfaderTitle')}
+                            </div>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <label className="text-[10px] text-zinc-400">
+                                {t('deck.xfSpeedLabel')}
+                                <select
+                                  value={draft.crossfader_speed}
+                                  onChange={(e) =>
+                                    updateDraft(tr.index, {
+                                      crossfader_speed: e.target.value as CrossfaderSpeed,
+                                    })
+                                  }
+                                  className="mt-0.5 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-100"
+                                >
+                                  {CROSSFADER_SPEEDS.map((sp) => (
+                                    <option key={sp.value} value={sp.value}>
+                                      {t(sp.labelKey)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="text-[10px] text-zinc-400">
+                                {t('deck.xfCurveLabel')}
+                                <select
+                                  value={draft.crossfader_curve}
+                                  onChange={(e) =>
+                                    updateDraft(tr.index, {
+                                      crossfader_curve: e.target.value as CrossfaderCurve,
+                                    })
+                                  }
+                                  className="mt-0.5 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-100"
+                                >
+                                  {CROSSFADER_CURVES.map((cv) => (
+                                    <option key={cv.value} value={cv.value}>
+                                      {t(cv.labelKey)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
+                            <label className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
+                              <span>{t('deck.xfBeatsLabel')}</span>
+                              <input
+                                type="number"
+                                min={0.25}
+                                max={64}
+                                step={0.25}
+                                placeholder={t('deck.xfBeatsPlaceholder')}
+                                value={draft.crossfader_beats ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  if (!raw) {
+                                    updateDraft(tr.index, { crossfader_beats: null });
+                                    return;
+                                  }
+                                  const num = Number(raw);
+                                  if (Number.isFinite(num)) {
+                                    updateDraft(tr.index, {
+                                      crossfader_beats: Math.max(0.25, Math.min(64, num)),
+                                    });
+                                  }
+                                }}
+                                className="w-24 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-right text-[11px] text-zinc-100"
+                              />
+                            </label>
+                            {showDropCutWarning && (
+                              <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-200">
+                                <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                                <span>{t('deck.xfDropCutWarning')}</span>
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex items-center justify-between pt-1 text-xs">

@@ -18,6 +18,7 @@ interface Props {
   deckStateRef: React.MutableRefObject<LiveDeckState>;
   metricsRef: React.MutableRefObject<AudioMetrics>;
   burstSignalRef: React.MutableRefObject<number>;
+  stageFftRef?: React.MutableRefObject<number[]>;
 }
 
 interface Particle {
@@ -53,6 +54,7 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
   deckStateRef,
   metricsRef,
   burstSignalRef,
+  stageFftRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const modeRef = useRef<VisualizerMode>(mode);
@@ -221,6 +223,22 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
         rms: smoothRms,
         kickFlash,
       };
+
+      // Export 64-bin downsampled FFT for real-time Stage LED sync
+      if (stageFftRef) {
+        const out = stageFftRef.current;
+        if (out.length !== 64) {
+          stageFftRef.current = new Array<number>(64).fill(0);
+        }
+        const dst = stageFftRef.current;
+        for (let i = 0; i < 64; i++) {
+          const binIdx = Math.min(
+            freqData.length - 1,
+            Math.floor(Math.pow(i / 64, 1.45) * 240) + 1,
+          );
+          dst[i] = freqData[binIdx] || 0;
+        }
+      }
 
       phase += 0.016 + smoothBass * 0.05 + st.transitionMoodIntensity * 0.03;
 
@@ -405,7 +423,7 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [analyser, deckStateRef, metricsRef, burstSignalRef]);
+  }, [analyser, deckStateRef, metricsRef, burstSignalRef, stageFftRef]);
 
   return (
     <canvas

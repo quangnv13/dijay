@@ -5,6 +5,27 @@ export type PlannerMode = 'peak_party' | 'harmonic_smooth';
 export type MasteringProfile = 'pa_club' | 'youtube';
 export type PlanSource = 'auto_script' | 'agent_director' | 'user_manual';
 
+export type TrackBEntryMode =
+  | 'transition_start'
+  | 'cue_in_at_swap'
+  | 'start_zero_at_swap';
+
+export type CrossfaderCurve =
+  | 'auto'
+  | 'smooth_cosine'
+  | 'equal_power'
+  | 'linear'
+  | 'fast_slam'
+  | 'sharp_cut';
+
+export type CrossfaderSpeed =
+  | 'auto'
+  | 'slow'
+  | 'medium'
+  | 'fast'
+  | 'slam'
+  | 'instant';
+
 export type BaseTransitionType =
   | 'bass_swap'
   | 'drop_cut'
@@ -183,6 +204,10 @@ export interface TransitionSuggestion {
   transition_bars: number;
   cue_out_bar: number | null;
   cue_in_bar: number | null;
+  track_b_entry_mode?: TrackBEntryMode | null;
+  crossfader_curve?: CrossfaderCurve | null;
+  crossfader_speed?: CrossfaderSpeed | null;
+  crossfader_beats?: number | null;
 }
 
 export interface TransitionSpec {
@@ -204,6 +229,10 @@ export interface TransitionSpec {
   hard_to_mix?: boolean;
   hard_to_mix_reason?: string;
   suggestions?: TransitionSuggestion[];
+  track_b_entry_mode?: TrackBEntryMode;
+  crossfader_curve?: CrossfaderCurve;
+  crossfader_speed?: CrossfaderSpeed;
+  crossfader_beats?: number | null;
 }
 
 export interface ExcludedTrackReport {
@@ -251,6 +280,10 @@ export interface PreviewMetadata {
   transition_end_sec: number;
   downbeat_times_sec: number[];
   wav_path: string;
+  swap_sec?: number | null;
+  xf_start_sec?: number | null;
+  xf_end_sec?: number | null;
+  track_b_entry_mode?: TrackBEntryMode | null;
 }
 
 export interface TransitionQCResult {
@@ -363,6 +396,10 @@ export interface LiveTimelineTrack {
   entry_sec: number;
   solo_start_sec: number;
   end_sec: number;
+  swap_sec?: number | null;
+  xf_start_sec?: number | null;
+  xf_end_sec?: number | null;
+  track_b_entry_mode?: TrackBEntryMode;
 }
 
 export interface LiveTransitionWindow {
@@ -382,6 +419,15 @@ export interface LiveTransitionWindow {
   transition_bars: number;
   camelot_distance: number | null;
   notes: string;
+  cue_in_bar?: number;
+  swap_sec?: number;
+  track_b_entry_mode?: TrackBEntryMode;
+  crossfader_curve?: CrossfaderCurve;
+  crossfader_speed?: CrossfaderSpeed;
+  crossfader_beats?: number | null;
+  xf_start_sec?: number | null;
+  xf_end_sec?: number | null;
+  resolved_crossfader_curve?: CrossfaderCurve | string | null;
 }
 
 export interface LiveDeckPayload {
@@ -397,4 +443,28 @@ export interface LiveDeckPayload {
   timeline: LiveTimelineTrack[];
   transitions: LiveTransitionWindow[];
   sampler_events?: SamplerEventSpec[];
+}
+
+export type ProjectSyncScope = 'project' | 'plan' | 'previews' | 'samples' | 'export';
+
+export interface AgentActivityState {
+  active: boolean;
+  status: 'running' | 'completed' | 'failed';
+  tool: string;
+  action: string;
+  message: string;
+  transition_index: number | null;
+  started_at?: string;
+  updated_at?: string;
+  finished_at?: string;
+  error?: string;
+  seq?: number;
+}
+
+export interface ProjectEventMessage {
+  type: 'connected' | 'project_changed' | 'agent_activity';
+  project: string;
+  scopes?: ProjectSyncScope[];
+  activity?: AgentActivityState | null;
+  timestamp?: string;
 }

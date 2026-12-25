@@ -2,7 +2,7 @@
 
 > **Language:** **English** | [Tiếng Việt (fx-cookbook.vi.md)](fx-cookbook.vi.md)
 
-Exact `base_transition`, **17 `fx_overlays`**, **R3 Beat-Synced One-Shot Sampler (`sampler_events`)**, and `params` supported by `src/dijay/mixer/fx.py`, `src/dijay/mixer/sampler.py`, and `src/dijay/models.py`.
+Exact `base_transition`, **`track_b_entry_mode`**, **`crossfader_curve` / `crossfader_speed` / `crossfader_beats`**, **17 `fx_overlays`**, **R3 Beat-Synced One-Shot Sampler (`sampler_events`)**, and `params` supported by `src/dijay/mixer/fx.py`, `src/dijay/mixer/transitions.py`, `src/dijay/mixer/sampler.py`, and `src/dijay/models.py`.
 
 ---
 
@@ -15,6 +15,57 @@ Exact `base_transition`, **17 `fx_overlays`**, **R3 Beat-Synced One-Shot Sampler
 | `virtual_extended_mix` | Synthesizes clean drum/instrumental runway on A out / B in | `8` or `16` | Radio/YouTube edits with immediate vocals or abrupt endings |
 | `vocal_bridge_mashup` | Carries vocal stem over incoming/outgoing drum+bass groove | `16` | Perfect/adjacent Camelot (`dist <= 1`) with catchy hook |
 | `drop_to_breakdown` | Pulls drums/bass out of A's peak into B's atmospheric breakdown | `8` or `16` | Breathing room after 2–3 intense tracks; emotional reset |
+
+---
+
+## 1b. Track B Entry Modes (`track_b_entry_mode`)
+
+Controls when Track B enters and which sample offset it starts from (`TrackBEntryMode` in `src/dijay/models.py`):
+
+| Value | `[0, swap_sample)` Behavior | `[swap_sample, overlap_n)` Behavior | Middle-Track `min_cue_out_bar` | Best Used When |
+| :--- | :--- | :--- | :--- | :--- |
+| `transition_start` *(default)* | Track B advances from `cue_in_bar` while muted/filtered per `base_transition` | Continues seamlessly from mid-slice into solo | `cue_in_bar + transition_bars` | Standard 16–32 bar clean drum/percussion intros meant to ride under Track A |
+| `cue_in_at_swap` | **Strictly silent (`0.0`)** — holds at `cue_in_bar` | Enters cleanly at unity (`1.0`, `<= 2 ms` anti-click edge), **all 4 stems active** from `cue_in_bar` | `cue_in_bar + post_swap_bars` | Beat-1 vocal hook, synth riff, or atmospheric `break` right at `cue_in_bar` that must not be swallowed before `swap_sample` |
+| `start_zero_at_swap` | **Strictly silent (`0.0`)** — holds at `0.00s` | Enters cleanly at unity (`1.0`, `<= 2 ms` anti-click edge), **all 4 stems active** from **`0.00s`** (sample `0`), while `cue_in_bar` still calibrates BPM | `1 + post_swap_bars` *(refined via `structures.downbeats` against `post_swap_in_sec`)* | Track B has a **signature pre-downbeat pickup** (`0.00s..downbeats[0]`) or fragile bar-1 break (e.g., *Thu Cuối Remix* `0.00s..13.60s`) |
+
+*(Note: `post_swap_bars = 1 if transition_bars <= 1 else transition_bars - (transition_bars // 2)`. When `track_b_entry_mode != "transition_start"`, `qc_transition` enforces pre-swap Track A energy dip + post-swap anti-dead-air guards and uses full-window telemetry caps of `18.0 dB` for `cue_in_at_swap` and `24.0 dB` for `start_zero_at_swap`.)*
+
+---
+
+## 1c. Crossfader Curve & Speed (`crossfader_curve`, `crossfader_speed`, `crossfader_beats`)
+
+Controls Track A → Track B crossfader shape and duration (`CrossfaderCurve`, `CrossfaderSpeed` in `src/dijay/models.py`, `crossfader_curves()` in `src/dijay/mixer/fx.py`, `resolve_crossfader_window()` in `src/dijay/mixer/transitions.py`):
+
+### Crossfader Curves (`crossfader_curve`)
+
+| Value | Formula (`t in [0, 1]`) | Sonic Feel & Best Pair |
+| :--- | :--- | :--- |
+| `auto` *(default)* | Preserves legacy per-`base_transition` fade when `speed == "auto"` & `crossfader_beats is None`; otherwise resolves from speed | Default backward-compatible setting |
+| `smooth_cosine` | `in = 0.5 * (1 - cos(pi * t))`, `out = 1 - in` | Silky S-curve glide; ideal for `drop_to_breakdown` and melodic Vietmix transitions |
+| `equal_power` | `out = cos(0.5 * pi * t)`, `in = sin(0.5 * pi * t)` (`out^2 + in^2 = 1`) | Constant-energy club blend; standard for `bass_swap` and `virtual_extended_mix` |
+| `linear` | `out = 1 - t`, `in = t` | Straight linear ramp (`-6 dB` midpoint); use only for gentle atmospheric crossfades |
+| `fast_slam` | `w = t^3`; `out = cos(0.5 * pi * w)`, `in = sin(0.5 * pi * w)` | Holds Track A `> 0.98` past midpoint then slams rapidly; ideal for key clash / `drop_cut` with snare/freeze/brake |
+| `sharp_cut` | Equal-power micro-edge (`32..441` samples) at midpoint (`1.0/0.0 -> 0.0/1.0`) | Zero-click razor flick; ideal for raw/riser `drop_cut` |
+
+### Crossfader Speeds (`crossfader_speed`) & `crossfader_beats`
+
+| Value | Window Width | Anchor Placement |
+| :--- | :--- | :--- |
+| `auto` *(default)* | Legacy per-`base_transition` window (or inferred from explicit `crossfader_curve` / `crossfader_beats`) | Per base transition |
+| `slow` | Full transition overlap `[0, overlap_n)` | Spans entire overlap |
+| `medium` | `min(overlap_n, 8 * beat_n)` (~8 beats / 2 bars) | Centered on `swap_sample` |
+| `fast` | `min(overlap_n, 2 * beat_n)` (~2 beats) | Centered on `swap_sample` |
+| `slam` | `max(4 * fade_n, round(0.5 * beat_n))` (~0.5 beat) | **Ends at `swap_sample`**: `[swap_sample - win, swap_sample)` |
+| `instant` | `max(64, round(1.5 * fade_n))` (`~15 ms`) | **Ends at `swap_sample`**: `[swap_sample - win, swap_sample)` |
+
+- **`auto` Resolution Rules:**
+  - Leaving `track_b_entry_mode: "transition_start"`, `crossfader_curve: "auto"`, `crossfader_speed: "auto"`, `crossfader_beats: null` guarantees **bit-for-bit identical** legacy DSP.
+  - When `crossfader_curve == "auto"` and `crossfader_speed != "auto"`: `slow`/`medium` → `equal_power`; `fast`/`slam` → `fast_slam`; `instant` → `sharp_cut`.
+  - When `crossfader_speed == "auto"` and `crossfader_curve != "auto"`: `sharp_cut` → `instant`; `fast_slam` → `slam`; `smooth_cosine` → `slow`; `equal_power`/`linear` → `medium`.
+  - When `crossfader_beats` (`0 < x <= 64.0`) is set: `win = max(64, min(overlap_n, round(crossfader_beats * beat_n)))` — ends at `swap_sample` if `eff_speed in {"slam", "instant"}`, otherwise centered on `swap_sample`.
+- **DSP Safety Notes:**
+  - On `bass_swap` with `slam`/`instant` (`xf_end <= swap_sample`), `env_a_bass` still drops cleanly by `swap_sample` (`>= 30 dB` attenuation), and `filter_sweep` / `reverb_wash` automatically shift to `[swap_sample - 4 * beat_n, swap_sample)` so they remain audible before Track A cuts.
+  - **Anti-Pattern:** **NEVER pair `drop_cut` with `crossfader_speed: "slow"` + `crossfader_curve: "linear"`** — Track A loses build-up energy early (`1.0 -> 0.5`) and bleeds drums/bass across the post-swap Drop. Use `sharp_cut` + `instant` or `fast_slam` + `slam`.
 
 ---
 
@@ -209,27 +260,80 @@ Separate from the `max 2` `fx_overlays` limit: attach up to **8 `SamplerEventSpe
 
 ---
 
-## 4. Signature Vinahouse / Vietmix Combos
+## 4. Signature Vinahouse / Vietmix Combos & `mix_plan.json` Snippets
 
 1. **Hypnotic Club Blend (Harmonic Match `dist <= 1`, 16 bars):**
-   - `bass_swap` + `filter_sweep` (`direction: "hpf_up"`, `q: 1.4`) + `vocal_echo_out` (`delay_beats: 0.75`)
+   - `bass_swap` + `filter_sweep` (`direction: "hpf_up"`, `q: 1.4`) + `vocal_echo_out` (`delay_beats: 0.75`) | `crossfader_curve: "equal_power"`, `crossfader_speed: "slow"`
 2. **Festival 8–16 Bar Uplifter Drop (Climax Build, 16 or 32 bars):**
-   - `drop_cut` + `pitch_riser` (`bars: 8`, `mode: "hybrid"`) + `impact_downlifter` (`downlifter_beats: 8.0`, `boom_enabled: true`)
+   - `drop_cut` + `pitch_riser` (`bars: 8`, `mode: "hybrid"`) + `impact_downlifter` (`downlifter_beats: 8.0`, `boom_enabled: true`) | `crossfader_curve: "sharp_cut"`, `crossfader_speed: "instant"`
    - *Optional Sampler:* `reverse_cymbal_crash` (`anchor: "swap"`, `beat_offset: 0.0`, `gain_db: -6.0`)
 3. **Accelerating Snare Sprint Drop (Key Clash or High Peak, 8 bars):**
-   - `drop_cut` + `pitched_snare_roll` (`roll_beats: 16.0`, `end_pitch_semitones: 12.0`) + `impact_downlifter` (`downlifter_beats: 8.0`)
+   - `drop_cut` + `pitched_snare_roll` (`roll_beats: 16.0`, `end_pitch_semitones: 12.0`) + `impact_downlifter` (`downlifter_beats: 8.0`) | `crossfader_curve: "fast_slam"`, `crossfader_speed: "slam"`
 4. **Long Dub Echo Melt (Harmonic or Emotional Blend, 16 bars):**
-   - `bass_swap` + `long_dub_echo` (`mode: "both"`, `delay_beats: 0.75`, `feedback: 0.80`, `tail_beats: 12.0`)
+   - `bass_swap` + `long_dub_echo` (`mode: "both"`, `delay_beats: 0.75`, `feedback: 0.80`, `tail_beats: 12.0`) | `crossfader_curve: "equal_power"`, `crossfader_speed: "slow"`
    - *Optional Sampler:* `dub_siren` (`anchor: "swap"`, `beat_offset: -4.0`, `gain_db: -8.0`)
 5. **Echo Freeze Slam Drop (Hook Word Capture, 8 bars):**
-   - `drop_cut` + `echo_freeze` (`target: "vocals"`, `freeze_beats: 8.0`, `feedback: 0.90`) + `riser_build` (`include_snare_roll: false`)
+   - `drop_cut` + `echo_freeze` (`target: "vocals"`, `freeze_beats: 8.0`, `feedback: 0.90`) + `riser_build` (`include_snare_roll: false`) | `crossfader_curve: "fast_slam"`, `crossfader_speed: "slam"`
 6. **Jet / Retro Texture Build (8 bars):**
-   - `bass_swap` + `flanger_phaser` (`mode: "jet"`, `cycle_bars: 2.0`, `mix: 0.65`) + `trans_gate` (`subdivision_beats: 0.5`)
-   - *Or* `drop_cut` + `bitcrush` (`bit_depth: 5.5`, `downsample_factor: 5.0`, `sweep: true`)
+   - `bass_swap` + `flanger_phaser` (`mode: "jet"`, `cycle_bars: 2.0`, `mix: 0.65`) + `trans_gate` (`subdivision_beats: 0.5`) | `crossfader_curve: "equal_power"`, `crossfader_speed: "medium"`
+   - *Or* `drop_cut` + `bitcrush` (`bit_depth: 5.5`, `downsample_factor: 5.0`, `sweep: true`) | `crossfader_curve: "sharp_cut"`, `crossfader_speed: "instant"`
 7. **Turntable Scratch / Tone Play Cut (Max 1–2× per set, 4–8 bars):**
-   - `drop_cut` + `scratch_tone_play` (`mode: "combo"`, `scratch_beats: 4.0`, `pitch_pattern: [0.0, 2.0, 4.0, 7.0]`)
+   - `drop_cut` + `scratch_tone_play` (`mode: "combo"`, `scratch_beats: 4.0`, `pitch_pattern: [0.0, 2.0, 4.0, 7.0]`) | `crossfader_curve: "sharp_cut"`, `crossfader_speed: "instant"`
    - *Optional Sampler:* `hype_mc` or `custom_wav` (`anchor: "swap"`, `beat_offset: -2.0`)
-8. **Emotional Breathing Room (Mid-Set Reset, 16 bars):**
-   - `drop_to_breakdown` + `reverb_wash` (`room_size: 0.90`) + `spiral_out` (`pitch_step_semitones: 0.5`)
+8. **Emotional Breathing Room / Cold-Start 0.00s Preservation (8–16 bars):**
+   - `drop_to_breakdown` + `reverb_wash` (`room_size: 0.90`) + `long_dub_echo` (or `spiral_out`) | `track_b_entry_mode: "start_zero_at_swap"` (when pre-downbeat intro exists) or `"cue_in_at_swap"`, `crossfader_curve: "smooth_cosine"`, `crossfader_speed: "medium"` (`<= 8` bars) / `"slow"` (`> 8` bars)
 9. **Hard Reset / Surprise Cut (Use max 1–2× per set, 4 bars):**
-   - `drop_cut` + `backspin` (`duration_sec: 0.45`) **or** `vinyl_brake` (`duration_sec: 0.65`)
+   - `drop_cut` + `backspin` (`duration_sec: 0.45`) **or** `vinyl_brake` (`duration_sec: 0.65`) | `crossfader_curve: "fast_slam"`, `crossfader_speed: "slam"`
+
+### Ready-to-Use `mix_plan.json` Transition Snippets
+
+**Snippet A — Cold-Start `0.00s` Atmospheric Intro Preservation (e.g., *LAVIEM → Thu Cuối*):**
+```json
+{
+  "base_transition": "drop_to_breakdown",
+  "track_b_entry_mode": "start_zero_at_swap",
+  "crossfader_curve": "smooth_cosine",
+  "crossfader_speed": "medium",
+  "cue_out_bar": 80,
+  "cue_in_bar": 1,
+  "transition_bars": 8,
+  "fx_overlays": [
+    { "fx_type": "reverb_wash", "params": { "wet_start": 0.12, "wet_end": 0.85, "hpf_end_hz": 650.0, "room_size": 0.9 } },
+    { "fx_type": "long_dub_echo", "params": { "mode": "both", "delay_beats": 0.75, "feedback": 0.78, "tail_beats": 12.0 } }
+  ]
+}
+```
+
+**Snippet B — `cue_in_at_swap` Peak Slam (`drop_cut` + `fast_slam` + `slam`):**
+```json
+{
+  "base_transition": "drop_cut",
+  "track_b_entry_mode": "cue_in_at_swap",
+  "crossfader_curve": "fast_slam",
+  "crossfader_speed": "slam",
+  "cue_out_bar": 65,
+  "cue_in_bar": 9,
+  "transition_bars": 8,
+  "fx_overlays": [
+    { "fx_type": "pitched_snare_roll", "params": { "roll_beats": 16.0, "end_pitch_semitones": 12.0, "final_1_32": true } },
+    { "fx_type": "impact_downlifter", "params": { "downlifter_beats": 8.0, "boom_enabled": true } }
+  ]
+}
+```
+
+**Snippet C — Key-Clash / Vocal-Risk Fast Bass Swap (`crossfader_beats: 2.0`):**
+```json
+{
+  "base_transition": "bass_swap",
+  "track_b_entry_mode": "transition_start",
+  "crossfader_curve": "fast_slam",
+  "crossfader_speed": "fast",
+  "crossfader_beats": 2.0,
+  "cue_out_bar": 73,
+  "cue_in_bar": 1,
+  "transition_bars": 8,
+  "fx_overlays": [
+    { "fx_type": "filter_sweep", "params": { "direction": "hpf_up", "q": 1.4 } }
+  ]
+}
+```

@@ -18,6 +18,7 @@ from dijay.models import (
     PlannerMode,
     SamplerEventSpec,
     SamplerSoundType,
+    TrackBEntryMode,
     TrackDossier,
     TrackStatus,
     TransitionSpec,
@@ -48,6 +49,24 @@ def _total_bars_from_structure(
         if isinstance(downbeats, list) and downbeats:
             return len(downbeats)
     return estimate_total_bars(dossier)
+
+
+def compute_post_swap_bars(transition_bars: int) -> int:
+    """Return number of whole 1-based bars consumed after swap_sample (ceiling for tb=1)."""
+    tb = int(transition_bars)
+    if tb <= 1:
+        return 1
+    return tb - (tb // 2)
+
+
+def compute_next_min_cue_out_bar(prev_tr: TransitionSpec) -> int:
+    """Minimum allowed `cue_out_bar` on the middle track following `prev_tr`."""
+    mode = getattr(prev_tr, "track_b_entry_mode", TrackBEntryMode.AT_TRANSITION_START)
+    if mode == TrackBEntryMode.CUE_IN_AT_SWAP:
+        return int(prev_tr.cue_in_bar) + compute_post_swap_bars(prev_tr.transition_bars)
+    if mode == TrackBEntryMode.START_ZERO_AT_SWAP:
+        return 1 + compute_post_swap_bars(prev_tr.transition_bars)
+    return int(prev_tr.cue_in_bar) + int(prev_tr.transition_bars)
 
 
 def _pair_bridgeable(bpm_a: float, bpm_b: float, max_stretch_pct: float) -> bool:
@@ -768,8 +787,36 @@ def validate_mix_plan(
             if idx > 0:
                 prev_tr = plan.transitions[idx - 1]
                 if prev_tr.track_b_id == tr.track_a_id:
-                    min_out = int(prev_tr.cue_in_bar) + int(prev_tr.transition_bars)
-                    if int(tr.cue_out_bar) < min_out:
+                    prev_mode = getattr(
+                        prev_tr, "track_b_entry_mode", TrackBEntryMode.AT_TRANSITION_START
+                    )
+                    min_out = compute_next_min_cue_out_bar(prev_tr)
+                    overlap_ok = True
+                    if prev_mode == TrackBEntryMode.START_ZERO_AT_SWAP and structures:
+                        st_mid = structures.get(tr.track_a_id) or {}
+                        downbeats_mid = st_mid.get("downbeats") or []
+                        mid_bpm = float(da.bpm)
+                        if (
+                            isinstance(downbeats_mid, list)
+                            and int(tr.cue_out_bar) <= len(downbeats_mid)
+                            and mid_bpm > 0.0
+                        ):
+                            tb_prev = int(prev_tr.transition_bars)
+                            post_swap_beats = (
+                                (tb_prev * 4) - ((tb_prev // 2) * 4)
+                                if tb_prev >= 2
+                                else 2
+                            )
+                            post_swap_in_sec = float(post_swap_beats) * 60.0 / mid_bpm
+                            cue_out_sec_mid = float(downbeats_mid[int(tr.cue_out_bar) - 1])
+                            if cue_out_sec_mid + 1e-3 < post_swap_in_sec:
+                                overlap_ok = False
+                        elif int(tr.cue_out_bar) < min_out:
+                            overlap_ok = False
+                    elif int(tr.cue_out_bar) < min_out:
+                        overlap_ok = False
+
+                    if not overlap_ok:
                         raise ValueError(
                             f"Transition {idx} cue_out_bar={tr.cue_out_bar} overlaps incoming "
                             f"transition {idx - 1} ending at bar {min_out} on '{tr.track_a_id}'"
@@ -916,7 +963,7 @@ def build_mix_plan(
         prev_combos.append(
             (spec.base_transition.value, tuple(fx.fx_type.value for fx in spec.fx_overlays))
         )
-        min_cue_out_bar = int(spec.cue_in_bar) + int(spec.transition_bars)
+        min_cue_out_bar = compute_next_min_cue_out_bar(spec)
 
     plan = MixPlan(
         project_name=state.project_name,

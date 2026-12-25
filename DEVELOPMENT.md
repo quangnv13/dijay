@@ -105,12 +105,15 @@ Many decoded Opus/AAC streams exhibit inter-sample peaks between **+2.6 and +3.7
   • Vocal Activity Map + faster-whisper Word Timestamps on vocals stem
   • Build "Track Musical Dossier" (bar-by-bar JSON + clean cue candidates + hook words)
   • MCP Server (dijay-mcp): AI Agent reads dossiers -> orders set (Peak-Party:
-    Vietmix 128-132 -> Vinahouse 134-140, flags > ±6% BPM outliers), choreographs FX
-    per pair -> validates & saves mix_plan.json
+    Vietmix 128-132 -> Vinahouse 134-140, flags > ±6% BPM outliers), choreographs FX,
+    track_b_entry_mode & crossfader curve/speed per pair -> validates mode-aware overlaps & saves mix_plan.json
                 │
                 ▼  STAGE 4: PRO DJ MIXING ENGINE, 17 FX + SAMPLER & AUTO-QC (Local CPU, float32)
   • Time-stretch: pyrubberband (R3 Finer engine, preserves kick transients)
   • Base Transitions: bass_swap | drop_cut | virtual_extended_mix | vocal_bridge_mashup | drop_to_breakdown
+  • Track B Entry Modes: transition_start (legacy) | cue_in_at_swap | start_zero_at_swap
+  • Crossfader Curves & Speeds: auto | smooth_cosine | equal_power | linear | fast_slam | sharp_cut
+    × auto | slow | medium | fast | slam | instant (+ optional crossfader_beats in (0, 64])
   • Signature DJ FX Overlays (17 beatgrid-locked FX, max 2 FX/transition):
     - Core (9): filter_sweep | vocal_echo_out | spiral_out | loop_roll | trans_gate
                 riser_build | reverb_wash | vinyl_brake | backspin
@@ -120,7 +123,7 @@ Many decoded Opus/AAC streams exhibit inter-sample peaks between **+2.6 and +3.7
   • Beat-Synced One-Shot Sampler (R3, DSP + custom .wav in projects/<project>/samples/):
     - airhorn | reggae_horn | siren | dub_siren | police_siren | laser_zap
       reverse_cymbal_crash | vocal_drop | hype_mc | custom_wav
-  • Automated Transition QC: measures bass_clash_db, vocal_clash, beat_offset_ms, energy_dip, true_peak
+  • Automated Transition QC (mode-aware): measures bass_clash_db, vocal_clash, beat_offset_ms, energy_dip (pre-swap + full-window + anti-dead-air), true_peak
     + renders transition_plot.png so the AI Agent self-audits before user audition
                 │
                 ▼  STAGE 5: FAST AUDITION LOOP (Ear-First Workflow)
@@ -186,8 +189,10 @@ Many decoded Opus/AAC streams exhibit inter-sample peaks between **+2.6 and +3.7
   - Runs **`faster-whisper` (`large-v3-turbo`)** on the clean `vocals` stem (~2–3 s/track on GPU) for **word-level Bar/Beat timestamps**, identifying hook words right before drops/chorus ends for accurate `loop_roll` or `vocal_echo_out`.
 - **Track Musical Dossier (`dossier.py`):**
   - Token-light JSON summary per track: `bpm`, `camelot`, `energy_avg`, `energy_peak`, `source_tier`, `warnings`, segment map with `vocal_density` and `kick_bass_energy`, plus downbeat-snapped **Clean Exit / Entry Candidates** with trailing hook words.
-- **Base Sequencer (`planner/sequencer.py` — default `peak_party`):**
+- **Base Sequencer & Pair Recommendations (`planner/sequencer.py`, `planner/cue_selector.py` — default `peak_party`):**
   - Built for continuous club sets (Vietmix 128–132 → Vinahouse 134–140 BPM): clusters around the dominant energy tempo, flags BPM outliers (`> ±6%`) in `r3_filter_report.json` instead of dropping tracks silently, and orders tracks by **Camelot Wheel** (`dist=0` > `±1` > `A↔B` > `+2 energy boost`), minimal BPM stretch (`< 3%` preferred for lossy tracks), and rising energy arc.
+  - **Mode-Aware Middle-Track Overlap Validation (`sequencer.py`):** Uses `compute_post_swap_bars(tb) = 1 if tb <= 1 else tb - (tb // 2)` and `compute_next_min_cue_out_bar(prev_tr)` (`cue_in_bar + transition_bars` for `transition_start`, `cue_in_bar + post_swap_bars` for `cue_in_at_swap`, `1 + post_swap_bars` refined against `structures[tid]["downbeats"]` and `post_swap_in_sec` for `start_zero_at_swap`).
+  - **Pair-Aware Crossfader & `at_swap` Suggestions (`cue_selector.py`):** `_recommend_crossfader` selects curve/speed/`crossfader_beats` per `base_transition`, Camelot distance, and `vocal_clash_risk`; `check_pair_compatibility` recommends `start_zero_at_swap`/`cue_in_at_swap` for quiet/vocal bar-1 openings; `build_transition_suggestions` adds `swap_cue_in_entry` and `cold_start_0s` cards while `select_transition_spec` keeps `(transition_start, auto, auto, None)` defaults for backward compatibility.
 - **MCP Server (`src/dijay/mcp/server.py` — `dijay-mcp` via `FastMCP` over `stdio`):**
   - Exposes 12 tools so an AI Agent acts as a full **DJ Director**:
 
@@ -195,12 +200,12 @@ Many decoded Opus/AAC streams exhibit inter-sample peaks between **+2.6 and +3.7
   | :--- | :--- |
   | `dijay_list_tracks(project)` | Lists all tracks: BPM, Camelot, duration, energy, source tier, clipping/BPM warnings. |
   | `dijay_get_track_dossier(project, track_id)` | Reads bar-by-bar structure, vocal map, lyrics per bar, and clean cue-in/cue-out candidates. |
-  | `dijay_check_pair(project, track_a, track_b)` | Evaluates Camelot compatibility, BPM stretch %, vocal clash risk, and recommended Base + FX combos. |
+  | `dijay_check_pair(project, track_a, track_b)` | Evaluates Camelot compatibility, BPM stretch %, vocal clash risk, and recommended Base/FX combos plus `recommended_track_b_entry_mode`, `recommended_crossfader_curve`, `recommended_crossfader_speed`, and `recommended_crossfader_beats`. |
   | `dijay_suggest_order(project, mode="peak_party")` | Generates an initial mathematical track order (BPM + Camelot + Energy) for creative refinement. |
-  | `dijay_list_fx_catalog()` | Returns all 5 Base Transitions, 17 FX Overlays (param names, defaults, bounds), and Sampler Presets. |
+  | `dijay_list_fx_catalog()` | Returns all 5 Base Transitions, 17 FX Overlays (param names, defaults, bounds), Sampler Presets, `track_b_entry_modes`, `crossfader_curves`, `crossfader_speeds`, and `crossfader_beats` schema. |
   | `dijay_list_samples(project)` | Lists custom `.wav` files in `projects/<project>/samples/`. |
-  | `dijay_set_mix_plan(project, plan)` | Validates and saves `mix_plan.json` (BPM ≤ ±6%, downbeat bounds, no overlapping middle transitions, combo diversity, valid `.wav` paths). |
-  | `dijay_update_transition(project, index, ...)` | Updates a single transition (base preset, `fx_overlays` + `params`, ±4/±8 bar cue shifts, `sampler_events`). |
+  | `dijay_set_mix_plan(project, plan)` | Validates and saves `mix_plan.json` (BPM ≤ ±6%, downbeat bounds, `crossfader_beats` in `(0, 64]`, mode-aware middle-track overlaps, combo diversity, valid `.wav` paths). |
+  | `dijay_update_transition(project, index, ...)` | Updates a single transition (base preset, `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats`, `clear_crossfader_beats`, `fx_overlays` + `params`, ±4/±8 bar cue shifts, `sampler_events`). |
   | `dijay_set_sampler_events(project, sampler_events, transition_index=None)` | Updates beat-synced one-shot sampler events for one transition or the full set (`MixPlan.sampler_events`). |
   | `dijay_render_preview(project, index)` | Renders a ~30s transition preview (`noi_XX_YY.wav`) in ~2–5s. |
   | `dijay_qc_transition(project, index)` | **Auto-QC:** measures `beat_offset_ms`, `bass_clash_db`, `vocal_clash_score`, `energy_dip_db`, `true_peak_dbtp` + renders `transition_plot.png` so the Agent can inspect & repair technical flaws before user audition. |
@@ -226,8 +231,12 @@ Many decoded Opus/AAC streams exhibit inter-sample peaks between **+2.6 and +3.7
     - Supports transition-relative placement (`anchor` + `beat_offset` snapped to `snap_subdivision`, max 8/transition) and track-relative placement (`track_id`, `bar`, `beat`, max 64/set) linearly interpolated across segment maps in `render_full_mix` and preview windows.
     - Custom `.wav` files in `projects/<project>/samples/` are validated against path traversal (`..`, `\`, `\x00`, outside `samples/` / `project_root`, `≤ 50 MB`), normalized to `44100 Hz` stereo `float32` (`-3 dBFS` pre-gain), and optionally pitch-shifted via `pedalboard.PitchShift`.
     - `reverse_cymbal_crash` uses `trigger_offset_samples` pre-roll so the crash lands squarely on the target beat; `_StreamingWavWriter` maintains a rolling pre-flush lookback buffer (`≤ 32 beats` + safety margin) so negative `beat_offset` and pre-roll swells work seamlessly across chunk boundaries.
+  - **Track B Entry Modes & Crossfader Curves/Speeds (`fx.py`, `transitions.py`, `engine.py`, `exporter.py`):**
+    - *Shared Swap Grid:* `compute_transition_grid()` and `compute_swap_sample()` in `transitions.py` are imported by `engine.py` so `build_preview_context_with_buses` and `render_full_mix` compute the exact same `swap_sample` before slicing Track B (`_compute_track_b_entry_window`). `exporter.py` `resolve_track_timings` Priority 3 mirrors the same `start_sample_b` and `solo_start_sample` math, and `mix_timeline.json` records `"transitions"` (`start_sec`, `swap_sec`, `end_sec`, `xf_start_sec`, `xf_end_sec`, `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats`, `resolved_crossfader_curve`) alongside incoming track timing metadata.
+    - *R2 `at_swap` Entry (`cue_in_at_swap` / `start_zero_at_swap`):* `[0, swap_sample)` keeps all Track B stems strictly `0.0`; `[swap_sample, overlap_n)` plays all 4 stems at `1.0` after an anti-click raised-cosine fade-in of `<= 2.0 ms` (`<= 88` samples at `44.1 kHz`), from `cue_in_sample` (`cue_in_at_swap`) or `0.00s` (`start_zero_at_swap`, while BPM calibration still anchors around `cue_in_bar`).
+    - *R3 Crossfader Curves & Speeds:* `crossfader_curves()` (`fx.py`) implements `smooth_cosine`, `equal_power`, `linear`, `fast_slam` (`w = t^3` warped equal-power), and `sharp_cut` (anti-click equal-power micro-edge). `resolve_crossfader_window()` (`transitions.py`) resolves `slow` (full overlap), `medium` (~8 beats centered), `fast` (~2 beats centered), `slam` (~0.5 beat ending at `swap_sample`), `instant` (~15 ms ending at `swap_sample`), and explicit `crossfader_beats`. In `bass_swap`, `env_a_bass` stays clamped to `env_a_xf` so sub-bass clears cleanly by `swap_sample`, while `filter_sweep` and `reverb_wash` automatically shift pre-swap (`[swap_sample - 4 * beat_n, swap_sample)`) when `xf_end <= swap_sample`. When `(transition_start, auto, auto, None)` is set, `render_transition` executes the untouched bit-exact legacy path.
 - **Automated Transition QC (`src/dijay/mixer/qc.py`):**
-  - Verifies `beat_offset_ms < 5.0`, `bass_clash_db <= -12.0`, `vocal_clash_score <= 0.30`, `energy_dip_db <= 6.0` (or `<= 12.0` for `drop_to_breakdown`, `vinyl_brake`, `backspin`, `echo_freeze`), and `true_peak_dbtp <= 0.0`, and renders `transition_plot.png`.
+  - Verifies `beat_offset_ms < 5.0`, `bass_clash_db <= -12.0`, `vocal_clash_score <= 0.30`, `true_peak_dbtp <= 0.0`, and mode-aware `energy_dip_db` (`transition_start`: `<= 6.0` or `<= 12.0` for `drop_to_breakdown` / `vinyl_brake` / `backspin` / `echo_freeze` / `scratch_tone_play`; `cue_in_at_swap`: strict Beat-1 downbeat `< 5.0 ms`, pre-swap dip `<= dip_limit`, post-swap anti-dead-air/attenuation `<= 3.0 dB`, full-window cap `<= 18.0 dB`; `start_zero_at_swap`: Track A beatgrid enforced while unquantized `0.00s` Track B is exempted, pre-swap dip `<= dip_limit`, post-swap anti-dead-air enforced, full-window cap `<= 24.0 dB`) + renders `transition_plot.png` (and reads `PreviewMetadata.swap_sec` in WAV-only fallback).
   - Uses a single-capture `beat_align_bus_a` snapshot right after Step 2 base routing (before Step 3 FX or `sampler_events`) and inspects `samples/*.wav` `mtime` for stale invalidation.
 
 ### 3.5. Stage 5 — Human-in-the-Loop Auditioning (`src/dijay/preview/`)
@@ -262,6 +271,8 @@ Runs **once** on the full unmastered `float32` mix:
 ├── DEVELOPMENT.md                  # Architecture & developer guide (English)
 ├── DEVELOPMENT.vi.md               # Architecture & developer guide (Vietnamese)
 ├── dijay-mcp.json                  # Portable MCP config (--directory ., DIJAY_PROJECTS_DIR=./projects)
+├── docs/
+│   └── UPGRADE_PLAN_SWAP_ENTRY_CROSSFADER.md # R2/R3 Track B entry & crossfader design + pilot_8tracks check
 ├── pyproject.toml                  # Managed by uv (Python 3.11)
 ├── .python-version                 # 3.11
 ├── src/
@@ -336,9 +347,9 @@ Runs **once** on the full unmastered `float32` mix:
 2. **Screen 2 — AI & Stems (`AiRunnerPage`):**
    - Choose **Local GPU / CPU (Auto-detect)** or **External Rented GPU (SSH)** (paste any `ssh -p ... user@host` command with parsed host/port/user/key preview), start **"Restore, Separate Stems & Analyze"**, and monitor real-time WebSocket progress. Offers local fallback if the external SSH server is unreachable.
 3. **Screen 3 — Transition Deck (`TransitionDeckPage`):**
-   - Displays the BPM-clustered, Camelot-ordered setlist (with drag/button reorder), WaveSurfer.js 30s preview player, **5 Base Transitions**, **17 FX Overlays** (max 2, inline parameter controls), Auto-QC status badges + plot modal, **Custom `.WAV` Sampler Library & Beat-Synced Pad Manager**, quick-trim / extended-outro buttons, and **~3s single-transition re-render**.
+   - Displays the BPM-clustered, Camelot-ordered setlist (with drag/button reorder), WaveSurfer.js 30s preview player (with `swap_sec` marker), **5 Base Transitions**, **Track B Entry Mode** (`transition_start` / `cue_in_at_swap` / `start_zero_at_swap`) + `cue_in_bar` controls, **Crossfader Curve & Speed** (`smooth_cosine`..`sharp_cut` × `slow`..`instant` + `crossfader_beats`), **17 FX Overlays** (max 2, inline parameter controls), Auto-QC status badges + plot modal, **Custom `.WAV` Sampler Library & Beat-Synced Pad Manager**, quick-trim / extended-outro buttons, and **~3s single-transition re-render**.
 4. **Screen 4 — Master, Export & Live DJ Deck (`MasterExportPage` + `LiveDeckPage`):**
-   - Select **PA Club (`-10.0 LUFS`)** or **Streaming / Video (`-14.0 LUFS`)**, optional Matchering 2.0 reference WAV + blend slider, **-12.0 LUFS loudness-matched A/B Comparison Player**, export downloads (`.wav`, `.flac`, `.mp3`, `.cue`, `tracklist.txt`), and **60fps Live DJ Deck** (`/:slug/play`).
+   - Select **PA Club (`-10.0 LUFS`)** or **Streaming / Video (`-14.0 LUFS`)**, optional Matchering 2.0 reference WAV + blend slider, **-12.0 LUFS loudness-matched A/B Comparison Player**, export downloads (`.wav`, `.flac`, `.mp3`, `.cue`, `tracklist.txt`), and **60fps Live DJ Deck** (`/:slug/play`, `choreography.ts` + `DjMixerCenter.tsx`) synchronized with `swap_sec`, pre-swap Track B `CUE READY` platter hold, and curve/speed crossfader motion.
 
 ---
 
@@ -356,8 +367,8 @@ Runs **once** on the full unmastered `float32` mix:
 ## 6. Mandatory Engineering Invariants for AI Agents
 
 1. **Audio Precision Invariant:** Never convert intermediate audio to lossy MP3/M4A or truncate to `int16` mid-pipeline. All internal DSP (including `.wav` sampler resampling/normalization in `mixer/sampler.py`) operates in **`(2, N)` `np.float32`** at `44100 Hz` (with `float64` IIR SOS filters and `resample_poly`) and guarantees zero `NaN`/`Inf`/hard-clipping (`true_peak_dbtp <= 0.0`).
-2. **Zero Phase/Click & Beatgrid Invariants:** Every splice, loop roll, bass swap, stem mute, FX window (R1/R2/R4), and one-shot sampler edge uses `5–15 ms` cosine micro-fades. Swept filters (`filter_sweep`, `pitch_riser`, `impact_downlifter`, `vinyl_brake`) update SVF coefficients over small blocks (`64–128 samples`) with continuous `zi`. Preserve the **single-capture `beat_align_bus_a` guard** and keep `impact_downlifter` / `sampler_events` out of `bus_a`.
+2. **Zero Phase/Click & Beatgrid Invariants:** Every splice, loop roll, bass swap, stem mute, FX window (R1/R2/R4), and one-shot sampler edge uses `5–15 ms` cosine micro-fades — except `at_swap` (`cue_in_at_swap` / `start_zero_at_swap`) Track B Beat-1 entry at `swap_sample`, which uses a `<= 2.0 ms` (`<= 88` samples) raised-cosine anti-click edge so Beat-1 onset stays `< 5.0 ms` for Auto-QC. Swept filters (`filter_sweep`, `pitch_riser`, `impact_downlifter`, `vinyl_brake`) update SVF coefficients over small blocks (`64–128 samples`) with continuous `zi`. Preserve the **single-capture `beat_align_bus_a` guard** and keep `impact_downlifter` / `sampler_events` out of `bus_a`.
 3. **Caching, Stale Invalidation & Idempotency:** GPU-intensive artifacts are cached by **input SHA-256 + model name + parameter version**. Stale-render checks (`needs_full_render`, `_needs_full_render`, `run_qc_for_project`) also track `mtime` on `projects/<project>/samples/*.wav`.
-4. **Config-Driven (`mix_plan.json`) & Security Invariants:** Never hardcode cue points, FX params, or sampler placements; persist everything in `mix_plan.json` (100% backward-compatible when `sampler_events` is absent). Validate every sampler `wav_path` strictly (`.wav` only, reject `..`, `\`, `\x00`, or paths outside `project_root` / `samples/`).
+4. **Config-Driven (`mix_plan.json`) & Security Invariants:** Never hardcode cue points, FX params, crossfader windows, or sampler placements; persist everything in `mix_plan.json` (100% backward-compatible: omitting `sampler_events` or omitting `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats` resolves to `(transition_start, auto, auto, None)` and executes the bit-exact legacy DSP path). Validate every sampler `wav_path` strictly (`.wav` only, reject `..`, `\`, `\x00`, or paths outside `project_root` / `samples/`).
 5. **Environment Discipline:** Always invoke Python/CLI via `uv run` (Python 3.11) and keep heavy GPU dependencies isolated under `[project.optional-dependencies] gpu`.
 6. **Testing & Objective Verification:** Always run `uv run pytest` (with off-`/tmp` `TMPDIR` and `--basetemp` when running full WAV suites) to verify DSP invariants, beatgrid alignment, LUFS/True Peak targets, MCP/API contracts, and zero-clipping; export 30s previews (`previews/noi_XX_YY.wav`) for subjective listening checks.

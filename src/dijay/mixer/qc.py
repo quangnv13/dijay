@@ -25,6 +25,7 @@ from dijay.models import (
     MixPlan,
     PreviewMetadata,
     ProjectState,
+    TrackBEntryMode,
     TransitionQCResult,
     TransitionSpec,
     atomic_write_json,
@@ -694,9 +695,45 @@ def qc_transition(
         else bus_b
     )
 
+    entry_mode = getattr(spec, "track_b_entry_mode", TrackBEntryMode.AT_TRANSITION_START)
+
     active_beat_count = 0
     if not valid_exp or span_hi <= span_lo:
         beat_offset_ms = 0.0
+    elif entry_mode == TrackBEntryMode.START_ZERO_AT_SWAP:
+        valid_exp_pre = [exp_f for exp_f in valid_exp if exp_f < sw_s]
+        exp_mix_list = valid_exp_pre if valid_exp_pre else valid_exp
+        span_lo_m = max(0, min(exp_mix_list) - win_n) if exp_mix_list else t0_s
+        span_hi_m = min(n, max(exp_mix_list) + win_n + 1) if exp_mix_list else sw_s
+        if align_a is not None:
+            env_aa = _onset_envelope(align_a, sr=sr)[:n]
+            offsets_ms, act_a, _, _, _, _ = _measure_bus_pair_offsets(
+                env_aa,
+                np.zeros_like(env_aa),
+                valid_exp,
+                span_lo,
+                span_hi,
+                win_n,
+                sr,
+                full_floor_ratio=0.02,
+            )
+            if offsets_ms:
+                active_beat_count = act_a
+                beat_offset_ms = float(max(offsets_ms))
+            else:
+                env_mix = _onset_envelope(safe_audio, sr=sr)
+                mix_offs, act_m = _measure_mix_offsets(
+                    env_mix, exp_mix_list, span_lo_m, span_hi_m, win_n, sr, full_floor_ratio=0.02
+                )
+                active_beat_count = act_m
+                beat_offset_ms = float(max(mix_offs)) if mix_offs else 0.0
+        else:
+            env_mix = _onset_envelope(safe_audio, sr=sr)
+            mix_offs, act_m = _measure_mix_offsets(
+                env_mix, exp_mix_list, span_lo_m, span_hi_m, win_n, sr, full_floor_ratio=0.02
+            )
+            active_beat_count = act_m
+            beat_offset_ms = float(max(mix_offs)) if mix_offs else 0.0
     elif align_a is not None and align_b is not None:
         env_aa = _onset_envelope(align_a, sr=sr)[:n]
         env_ab = _onset_envelope(align_b, sr=sr)[:n]
@@ -722,7 +759,12 @@ def qc_transition(
         beat_offset_ms = float(max(mix_offs)) if mix_offs else 0.0
 
     extra_bus_offsets: list[float] = []
-    if drums_b_active and align_b is drums_b and bus_b is not None:
+    if (
+        entry_mode != TrackBEntryMode.START_ZERO_AT_SWAP
+        and drums_b_active
+        and align_b is drums_b
+        and bus_b is not None
+    ):
         extra_bus_offsets.extend(
             _cross_check_bus_on_active_drums(bus_b, drums_b, vocals_b, drum_idxs_b, pk_db_ref)
         )
@@ -790,8 +832,44 @@ def qc_transition(
         if (spec.base_transition == BaseTransitionType.DROP_TO_BREAKDOWN or has_brake)
         else 6.0
     )
-    if energy_dip_db > dip_limit:
-        issues.append(f"Energy dip {energy_dip_db:.1f} dB (> {dip_limit:.1f} dB)")
+    if entry_mode == TrackBEntryMode.AT_TRANSITION_START:
+        if energy_dip_db > dip_limit:
+            issues.append(f"Energy dip {energy_dip_db:.1f} dB (> {dip_limit:.1f} dB)")
+    else:
+        if sw_s > t0_s + 64:
+            pre_swap_dip_db = measure_energy_dip_db(
+                safe_audio[:, :sw_s], t0_s, sw_s, bpm=bpm, sr=sr
+            )
+            if pre_swap_dip_db > dip_limit:
+                issues.append(
+                    f"Pre-swap energy dip {pre_swap_dip_db:.1f} dB (> {dip_limit:.1f} dB)"
+                )
+
+        post_seg = safe_audio[:, sw_s:t1_s]
+        if post_seg.shape[1] == 0 or float(np.max(np.abs(post_seg))) <= 1e-4:
+            issues.append("Energy dip / silence detected after swap_sample")
+        if bus_b is not None:
+            post_b_seg = bus_b[:, sw_s:t1_s]
+            if post_b_seg.shape[1] == 0 or float(np.max(np.abs(post_b_seg))) <= 1e-4:
+                issues.append("Track B silent after swap_sample")
+            elif (
+                not has_brake
+                and spec.base_transition != BaseTransitionType.DROP_TO_BREAKDOWN
+            ):
+                mix_post_db = _rms_db(post_seg)
+                bus_b_post_db = _rms_db(post_b_seg)
+                if mix_post_db < bus_b_post_db - 3.0:
+                    issues.append(
+                        f"Track B attenuated in mix after swap_sample "
+                        f"({mix_post_db:.1f} dBFS < {bus_b_post_db - 3.0:.1f} dBFS)"
+                    )
+
+        full_dip_limit = max(
+            dip_limit,
+            24.0 if entry_mode == TrackBEntryMode.START_ZERO_AT_SWAP else 18.0,
+        )
+        if energy_dip_db > full_dip_limit:
+            issues.append(f"Energy dip {energy_dip_db:.1f} dB (> {full_dip_limit:.1f} dB)")
 
     result = TransitionQCResult(
         index=spec.index,
@@ -947,13 +1025,18 @@ def run_qc_for_project(
                 t_start_sec = pmeta.transition_start_sec
                 t_end_sec = pmeta.transition_end_sec
                 downbeats = pmeta.downbeat_times_sec
+                swap_sample = (
+                    int(round(pmeta.swap_sec * sr))
+                    if pmeta.swap_sec is not None
+                    else None
+                )
             else:
                 dur = preview_audio.shape[1] / float(sr)
                 t_start_sec = dur * 0.25
                 t_end_sec = dur * 0.75
                 downbeats = []
+                swap_sample = None
             bus_a = bus_b = beat_align_bus_a = drums_a = drums_b = vocals_a = vocals_b = None
-            swap_sample = None
             beat_times = None
 
         rel_wav = str(wav_path.relative_to(paths.root)) if wav_path.exists() else None

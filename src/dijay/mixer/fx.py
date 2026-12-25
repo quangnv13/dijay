@@ -13,7 +13,7 @@ from scipy.signal import butter, sosfilt, sosfiltfilt
 
 from dijay.config import DijaySettings, get_settings
 from dijay.mixer.stretch import DEFAULT_SR, ensure_stereo_f32
-from dijay.models import FxOverlaySpec, FxOverlayType
+from dijay.models import CrossfaderCurve, FxOverlaySpec, FxOverlayType
 
 FilterType = Literal["high", "low", "band"]
 SweepDirection = Literal["hpf_up", "hpf_down", "lpf_down", "lpf_up", "bpf_up", "bpf_down"]
@@ -56,6 +56,59 @@ def equal_power_curves(n_samples: int) -> tuple[np.ndarray, np.ndarray]:
     fade_out = np.cos(0.5 * np.pi * t).astype(np.float32)
     fade_in = np.sin(0.5 * np.pi * t).astype(np.float32)
     return fade_out, fade_in
+
+
+def crossfader_curves(
+    n_samples: int,
+    curve: CrossfaderCurve | str = CrossfaderCurve.EQUAL_POWER,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Return `(fade_out, fade_in)` float32 crossfader envelopes bounded in `[0.0, 1.0]`
+    with anti-click smoothness for all 5 non-`AUTO` `CrossfaderCurve` modes.
+    If `CrossfaderCurve.AUTO` is passed directly, safely defaults to `EQUAL_POWER`.
+    """
+    cf_curve = curve if isinstance(curve, CrossfaderCurve) else CrossfaderCurve(str(curve))
+    if cf_curve == CrossfaderCurve.AUTO:
+        cf_curve = CrossfaderCurve.EQUAL_POWER
+
+    if n_samples <= 0:
+        empty = np.zeros(0, dtype=np.float32)
+        return empty, empty
+    if n_samples == 1:
+        return np.zeros(1, dtype=np.float32), np.ones(1, dtype=np.float32)
+
+    if cf_curve == CrossfaderCurve.SMOOTH_COSINE:
+        return cosine_curves(n_samples)
+    if cf_curve == CrossfaderCurve.EQUAL_POWER:
+        return equal_power_curves(n_samples)
+    if cf_curve == CrossfaderCurve.LINEAR:
+        t = np.arange(n_samples, dtype=np.float64) / float(n_samples - 1)
+        fade_in = np.clip(t, 0.0, 1.0).astype(np.float32)
+        fade_out = np.clip(1.0 - t, 0.0, 1.0).astype(np.float32)
+        return fade_out, fade_in
+    if cf_curve == CrossfaderCurve.FAST_SLAM:
+        t = np.arange(n_samples, dtype=np.float64) / float(n_samples - 1)
+        w = t ** 3.0
+        fade_out = np.clip(np.cos(0.5 * np.pi * w), 0.0, 1.0).astype(np.float32)
+        fade_in = np.clip(np.sin(0.5 * np.pi * w), 0.0, 1.0).astype(np.float32)
+        return fade_out, fade_in
+    if cf_curve == CrossfaderCurve.SHARP_CUT:
+        if n_samples <= 512:
+            return equal_power_curves(n_samples)
+        edge = min(n_samples // 4, max(32, min(441, n_samples // 16)))
+        mid = n_samples // 2
+        e_start = max(0, mid - edge // 2)
+        e_end = min(n_samples, e_start + edge)
+        e_out, e_in = equal_power_curves(e_end - e_start)
+        fade_out = np.zeros(n_samples, dtype=np.float32)
+        fade_in = np.zeros(n_samples, dtype=np.float32)
+        fade_out[:e_start] = 1.0
+        fade_out[e_start:e_end] = e_out
+        fade_in[e_start:e_end] = e_in
+        fade_in[e_end:] = 1.0
+        return fade_out, fade_in
+
+    raise ValueError(f"Unsupported CrossfaderCurve: {curve}")
 
 
 def apply_micro_fades(

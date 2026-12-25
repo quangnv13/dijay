@@ -2,7 +2,7 @@
 
 > **Ngôn ngữ:** [English (fx-cookbook.md)](fx-cookbook.md) | **Tiếng Việt**
 
-Danh mục chính xác **5 `base_transition`**, **17 `fx_overlays`**, **R3 Beat-Synced One-Shot Sampler (`sampler_events`)** và `params` được hỗ trợ trong `src/dijay/mixer/fx.py`, `src/dijay/mixer/sampler.py` và `src/dijay/models.py`.
+Danh mục chính xác **5 `base_transition`**, **`track_b_entry_mode`**, **`crossfader_curve` / `crossfader_speed` / `crossfader_beats`**, **17 `fx_overlays`**, **R3 Beat-Synced One-Shot Sampler (`sampler_events`)** và `params` được hỗ trợ trong `src/dijay/mixer/fx.py`, `src/dijay/mixer/transitions.py`, `src/dijay/mixer/sampler.py` và `src/dijay/models.py`.
 
 ---
 
@@ -15,6 +15,57 @@ Danh mục chính xác **5 `base_transition`**, **17 `fx_overlays`**, **R3 Beat-
 | `virtual_extended_mix` | Tổng hợp đoạn trống sạch ở cuối A / đầu B | `8` hoặc `16` | Bản edit vào lời ngay lập tức hoặc kết cụt |
 | `vocal_bridge_mashup` | Giữ câu vocal của bài này bay trên nền trống+bass bài kia | `16` | Hợp tông khít (`dist <= 1`) có câu hook bắt tai |
 | `drop_to_breakdown` | Rút trống/bass bài A để rơi vào đoạn breakdown êm của bài B | `8` hoặc `16` | Tạo khoảng thở sau 2–3 bài căng; chuyển dải cảm xúc |
+
+---
+
+## 1b. Chế Độ Vào Bài B (`track_b_entry_mode`)
+
+Điều khiển thời điểm bài B cất tiếng và mốc bắt đầu đọc audio của bài B (`TrackBEntryMode` trong `src/dijay/models.py`):
+
+| Giá trị | Hành vi `[0, swap_sample)` | Hành vi `[swap_sample, overlap_n)` | `min_cue_out_bar` bài giữa | Dùng tốt nhất khi |
+| :--- | :--- | :--- | :--- | :--- |
+| `transition_start` *(mặc định)* | Bài B chạy từ `cue_in_bar` nhưng bị tắt/lọc theo `base_transition` | Tiếp tục liền mạch từ giữa đoạn chuyển sang solo | `cue_in_bar + transition_bars` | Intro trống/bộ gõ 16–32 bar sạch dùng để gối dần dưới bài A |
+| `cue_in_at_swap` | **Im lặng tuyệt đối (`0.0`)** — giữ nguyên tại `cue_in_bar` | Vào tròn đầy (`1.0`, cạnh chống click `<= 2 ms`), **mở cả 4 stems** từ `cue_in_bar` | `cue_in_bar + post_swap_bars` | Hook vocal, riff synth, hoặc đoạn `break` mở ngay tại `cue_in_bar` không được phép bị nuốt trước `swap_sample` |
+| `start_zero_at_swap` | **Im lặng tuyệt đối (`0.0`)** — giữ nguyên tại `0.00s` | Vào tròn đầy (`1.0`, cạnh chống click `<= 2 ms`), **mở cả 4 stems** từ **`0.00s`** (mẫu `0`), trong khi `cue_in_bar` vẫn hiệu chuẩn BPM | `1 + post_swap_bars` *(tinh chỉnh theo `structures.downbeats` so với `post_swap_in_sec`)* | Bài B có **đoạn dạo mở đầu trước phách 1** (`0.00s..downbeats[0]`) hoặc đoạn break nhẹ ở bar 1 (vd: *Thu Cuối Remix* `0.00s..13.60s`) |
+
+*(Ghi chú: `post_swap_bars = 1 if transition_bars <= 1 else transition_bars - (transition_bars // 2)`. Khi `track_b_entry_mode != "transition_start"`, `qc_transition` kiểm tra chặt sụt năng lượng bài A trước swap + chống im lặng sau swap, đồng thời dùng ngưỡng telemetry toàn vùng `18.0 dB` cho `cue_in_at_swap` và `24.0 dB` cho `start_zero_at_swap`.)*
+
+---
+
+## 1c. Đường Cong & Tốc Độ Crossfader (`crossfader_curve`, `crossfader_speed`, `crossfader_beats`)
+
+Điều khiển hình dạng đường bao và bề rộng cửa sổ gạt crossfader từ bài A sang bài B (`CrossfaderCurve`, `CrossfaderSpeed` trong `src/dijay/models.py`, `crossfader_curves()` trong `src/dijay/mixer/fx.py`, `resolve_crossfader_window()` trong `src/dijay/mixer/transitions.py`):
+
+### Đường Cong Crossfader (`crossfader_curve`)
+
+| Giá trị | Công thức (`t trong [0, 1]`) | Cảm giác âm thanh & cặp bài phù hợp |
+| :--- | :--- | :--- |
+| `auto` *(mặc định)* | Giữ nguyên đường bao cũ theo `base_transition` nếu `speed == "auto"` và `crossfader_beats is None`; ngược lại suy theo tốc độ | Mặc định tương thích ngược 100% |
+| `smooth_cosine` | `in = 0.5 * (1 - cos(pi * t))`, `out = 1 - in` | Đường cong chữ S êm mượt; lý tưởng cho `drop_to_breakdown` và Vietmix giàu cảm xúc |
+| `equal_power` | `out = cos(0.5 * pi * t)`, `in = sin(0.5 * pi * t)` (`out^2 + in^2 = 1`) | Giữ đều tổng năng lượng; chuẩn cho `bass_swap` và `virtual_extended_mix` |
+| `linear` | `out = 1 - t`, `in = t` | Đường thẳng tuyến tính (`-6 dB` ở giữa); chỉ dùng cho blend nhẹ nhàng |
+| `fast_slam` | `w = t^3`; `out = cos(0.5 * pi * w)`, `in = sin(0.5 * pi * w)` | Giữ bài A `> 0.98` qua điểm giữa rồi gạt dốc gắt cuối cửa sổ; hợp cặp chọi tông hoặc `drop_cut` kèm snare/freeze/brake |
+| `sharp_cut` | Chuyển bậc sắc với viền equal-power chống click (`32..441` mẫu) ở giữa (`1.0/0.0 -> 0.0/1.0`) | Gạt tức thì không tiếng click; hợp `drop_cut` thô hoặc kèm riser |
+
+### Tốc Độ Crossfader (`crossfader_speed`) & `crossfader_beats`
+
+| Giá trị | Bề rộng cửa sổ | Vị trí neo |
+| :--- | :--- | :--- |
+| `auto` *(mặc định)* | Cửa sổ cũ theo `base_transition` (hoặc suy ra nếu đã đặt `crossfader_curve` / `crossfader_beats`) | Theo từng base transition |
+| `slow` | Toàn bộ vùng chuyển `[0, overlap_n)` | Phủ toàn bộ vùng gối |
+| `medium` | `min(overlap_n, 8 * beat_n)` (~8 beats / 2 bars) | Lấy tâm tại `swap_sample` |
+| `fast` | `min(overlap_n, 2 * beat_n)` (~2 beats) | Lấy tâm tại `swap_sample` |
+| `slam` | `max(4 * fade_n, round(0.5 * beat_n))` (~0.5 beat) | **Kết thúc tại `swap_sample`**: `[swap_sample - win, swap_sample)` |
+| `instant` | `max(64, round(1.5 * fade_n))` (`~15 ms`) | **Kết thúc tại `swap_sample`**: `[swap_sample - win, swap_sample)` |
+
+- **Quy tắc phân giải `auto`:**
+  - Giữ `track_b_entry_mode: "transition_start"`, `crossfader_curve: "auto"`, `crossfader_speed: "auto"`, `crossfader_beats: null` đảm bảo **khớp từng bit** với DSP cũ.
+  - Khi `crossfader_curve == "auto"` và `crossfader_speed != "auto"`: `slow`/`medium` → `equal_power`; `fast`/`slam` → `fast_slam`; `instant` → `sharp_cut`.
+  - Khi `crossfader_speed == "auto"` và `crossfader_curve != "auto"`: `sharp_cut` → `instant`; `fast_slam` → `slam`; `smooth_cosine` → `slow`; `equal_power`/`linear` → `medium`.
+  - Khi đặt `crossfader_beats` (`0 < x <= 64.0`): `win = max(64, min(overlap_n, round(crossfader_beats * beat_n)))` — kết thúc tại `swap_sample` nếu `eff_speed in {"slam", "instant"}`, ngược lại lấy tâm tại `swap_sample`.
+- **Lưu ý An Toàn DSP:**
+  - Trên `bass_swap` dùng `slam`/`instant` (`xf_end <= swap_sample`), `env_a_bass` vẫn cắt sạch trước `swap_sample` (`>= 30 dB`), và `filter_sweep` / `reverb_wash` tự dời sang `[swap_sample - 4 * beat_n, swap_sample)` để luôn nghe rõ trước khi bài A tắt.
+  - **Anti-Pattern:** **TUYỆT ĐỐI KHÔNG ghép `drop_cut` với `crossfader_speed: "slow"` + `crossfader_curve: "linear"`** — bài A bị tụt lực trước `swap_sample` (`1.0 -> 0.5`) và vẫn dính trống/bass đè lên Drop bài B. Luôn dùng `sharp_cut` + `instant` hoặc `fast_slam` + `slam`.
 
 ---
 
@@ -209,27 +260,80 @@ Giả lập chà đĩa Baby Scratch, cắt fader Transform hoặc nhảy nốt T
 
 ---
 
-## 4. Các Combo Vinahouse / Vietmix Kinh Điển
+## 4. Các Combo Vinahouse / Vietmix Kinh Điển & Mẫu `mix_plan.json`
 
 1. **Club Blend Mê Hoặc (Hợp tông `dist <= 1`, 16 bars):**
-   - `bass_swap` + `filter_sweep` (`direction: "hpf_up"`, `q: 1.4`) + `vocal_echo_out` (`delay_beats: 0.75`)
+   - `bass_swap` + `filter_sweep` (`direction: "hpf_up"`, `q: 1.4`) + `vocal_echo_out` (`delay_beats: 0.75`) | `crossfader_curve: "equal_power"`, `crossfader_speed: "slow"`
 2. **Build-Up Lễ Hội 8–16 Bar Nổ Drop (16 hoặc 32 bars):**
-   - `drop_cut` + `pitch_riser` (`bars: 8`, `mode: "hybrid"`) + `impact_downlifter` (`downlifter_beats: 8.0`, `boom_enabled: true`)
+   - `drop_cut` + `pitch_riser` (`bars: 8`, `mode: "hybrid"`) + `impact_downlifter` (`downlifter_beats: 8.0`, `boom_enabled: true`) | `crossfader_curve: "sharp_cut"`, `crossfader_speed: "instant"`
    - *Sampler gợi ý:* `reverse_cymbal_crash` (`anchor: "swap"`, `beat_offset: 0.0`, `gain_db: -6.0`)
 3. **Snare Roll Tăng Tốc Vào Drop (Chọi tông hoặc đỉnh cao trào, 8 bars):**
-   - `drop_cut` + `pitched_snare_roll` (`roll_beats: 16.0`, `end_pitch_semitones: 12.0`) + `impact_downlifter` (`downlifter_beats: 8.0`)
+   - `drop_cut` + `pitched_snare_roll` (`roll_beats: 16.0`, `end_pitch_semitones: 12.0`) + `impact_downlifter` (`downlifter_beats: 8.0`) | `crossfader_curve: "fast_slam"`, `crossfader_speed: "slam"`
 4. **Long Dub Echo Hòa Quyện (16 bars):**
-   - `bass_swap` + `long_dub_echo` (`mode: "both"`, `delay_beats: 0.75`, `feedback: 0.80`, `tail_beats: 12.0`)
+   - `bass_swap` + `long_dub_echo` (`mode: "both"`, `delay_beats: 0.75`, `feedback: 0.80`, `tail_beats: 12.0`) | `crossfader_curve: "equal_power"`, `crossfader_speed: "slow"`
    - *Sampler gợi ý:* `dub_siren` (`anchor: "swap"`, `beat_offset: -4.0`, `gain_db: -8.0`)
 5. **Echo Freeze Đóng Băng Câu Hát Rồi Slam Drop (8 bars):**
-   - `drop_cut` + `echo_freeze` (`target: "vocals"`, `freeze_beats: 8.0`, `feedback: 0.90`) + `riser_build` (`include_snare_roll: false`)
+   - `drop_cut` + `echo_freeze` (`target: "vocals"`, `freeze_beats: 8.0`, `feedback: 0.90`) + `riser_build` (`include_snare_roll: false`) | `crossfader_curve: "fast_slam"`, `crossfader_speed: "slam"`
 6. **Build Jet / Retro Texture (8 bars):**
-   - `bass_swap` + `flanger_phaser` (`mode: "jet"`, `cycle_bars: 2.0`, `mix: 0.65`) + `trans_gate` (`subdivision_beats: 0.5`)
-   - *Hoặc* `drop_cut` + `bitcrush` (`bit_depth: 5.5`, `downsample_factor: 5.0`, `sweep: true`)
+   - `bass_swap` + `flanger_phaser` (`mode: "jet"`, `cycle_bars: 2.0`, `mix: 0.65`) + `trans_gate` (`subdivision_beats: 0.5`) | `crossfader_curve: "equal_power"`, `crossfader_speed: "medium"`
+   - *Hoặc* `drop_cut` + `bitcrush` (`bit_depth: 5.5`, `downsample_factor: 5.0`, `sweep: true`) | `crossfader_curve: "sharp_cut"`, `crossfader_speed: "instant"`
 7. **Scratch / Tone Play Tạo Điểm Nhấn (Tối đa 1–2× mỗi set, 4–8 bars):**
-   - `drop_cut` + `scratch_tone_play` (`mode: "combo"`, `scratch_beats: 4.0`, `pitch_pattern: [0.0, 2.0, 4.0, 7.0]`)
+   - `drop_cut` + `scratch_tone_play` (`mode: "combo"`, `scratch_beats: 4.0`, `pitch_pattern: [0.0, 2.0, 4.0, 7.0]`) | `crossfader_curve: "sharp_cut"`, `crossfader_speed: "instant"`
    - *Sampler gợi ý:* `hype_mc` hoặc `custom_wav` (`anchor: "swap"`, `beat_offset: -2.0`)
-8. **Khoảng Thở Cảm Xúc Giữa Set (16 bars):**
-   - `drop_to_breakdown` + `reverb_wash` (`room_size: 0.90`) + `spiral_out` (`pitch_step_semitones: 0.5`)
+8. **Khoảng Thở Cảm Xúc / Giữ Nguyên Intro `0.00s` (8–16 bars):**
+   - `drop_to_breakdown` + `reverb_wash` (`room_size: 0.90`) + `long_dub_echo` (hoặc `spiral_out`) | `track_b_entry_mode: "start_zero_at_swap"` (nếu có đoạn dạo trước phách 1) hoặc `"cue_in_at_swap"`, `crossfader_curve: "smooth_cosine"`, `crossfader_speed: "medium"` (`<= 8` bars) / `"slow"` (`> 8` bars)
 9. **Cắt Gắt Tạo Bất Ngờ (Tối đa 1–2× mỗi set, 4 bars):**
-   - `drop_cut` + `backspin` (`duration_sec: 0.45`) **hoặc** `vinyl_brake` (`duration_sec: 0.65`)
+   - `drop_cut` + `backspin` (`duration_sec: 0.45`) **hoặc** `vinyl_brake` (`duration_sec: 0.65`) | `crossfader_curve: "fast_slam"`, `crossfader_speed: "slam"`
+
+### Mẫu JSON `mix_plan.json` Dùng Ngay
+
+**Mẫu A — Bảo Toàn Intro `0.00s` Giàu Cảm Xúc (kiểu *LAVIEM → Thu Cuối*):**
+```json
+{
+  "base_transition": "drop_to_breakdown",
+  "track_b_entry_mode": "start_zero_at_swap",
+  "crossfader_curve": "smooth_cosine",
+  "crossfader_speed": "medium",
+  "cue_out_bar": 80,
+  "cue_in_bar": 1,
+  "transition_bars": 8,
+  "fx_overlays": [
+    { "fx_type": "reverb_wash", "params": { "wet_start": 0.12, "wet_end": 0.85, "hpf_end_hz": 650.0, "room_size": 0.9 } },
+    { "fx_type": "long_dub_echo", "params": { "mode": "both", "delay_beats": 0.75, "feedback": 0.78, "tail_beats": 12.0 } }
+  ]
+}
+```
+
+**Mẫu B — `cue_in_at_swap` Đánh Thẳng Peak Slam (`drop_cut` + `fast_slam` + `slam`):**
+```json
+{
+  "base_transition": "drop_cut",
+  "track_b_entry_mode": "cue_in_at_swap",
+  "crossfader_curve": "fast_slam",
+  "crossfader_speed": "slam",
+  "cue_out_bar": 65,
+  "cue_in_bar": 9,
+  "transition_bars": 8,
+  "fx_overlays": [
+    { "fx_type": "pitched_snare_roll", "params": { "roll_beats": 16.0, "end_pitch_semitones": 12.0, "final_1_32": true } },
+    { "fx_type": "impact_downlifter", "params": { "downlifter_beats": 8.0, "boom_enabled": true } }
+  ]
+}
+```
+
+**Mẫu C — Chọi Tông / Nguy Cơ Đè Vocal với Bass Swap Nhanh (`crossfader_beats: 2.0`):**
+```json
+{
+  "base_transition": "bass_swap",
+  "track_b_entry_mode": "transition_start",
+  "crossfader_curve": "fast_slam",
+  "crossfader_speed": "fast",
+  "crossfader_beats": 2.0,
+  "cue_out_bar": 73,
+  "cue_in_bar": 1,
+  "transition_bars": 8,
+  "fx_overlays": [
+    { "fx_type": "filter_sweep", "params": { "direction": "hpf_up", "q": 1.4 } }
+  ]
+}
+```

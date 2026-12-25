@@ -1,4 +1,7 @@
 import type {
+  BaseTransitionType,
+  CrossfaderCurve,
+  CrossfaderSpeed,
   ExportStatusPayload,
   JobSummary,
   LiveDeckPayload,
@@ -11,10 +14,12 @@ import type {
   SampleFileInfo,
   SamplerEventSpec,
   StemPreset,
+  TrackBEntryMode,
   TrackView,
   TransitionQCResult,
   TransitionSpec,
 } from '../types/dijay';
+import type { StageConfig, StageConfigResponse } from '../stage/types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -324,7 +329,7 @@ export function patchTransition(
   projectName: string,
   index: number,
   patch: {
-    base_transition?: string;
+    base_transition?: BaseTransitionType | string;
     fx_overlays?: Array<string | { fx_type: string; params?: Record<string, unknown> }>;
     sampler_events?: SamplerEventSpec[];
     cue_out_bar?: number;
@@ -335,6 +340,10 @@ export function patchTransition(
     target_bpm?: number;
     notes?: string;
     director_source?: 'auto_script' | 'agent_director' | 'user_manual';
+    track_b_entry_mode?: TrackBEntryMode;
+    crossfader_curve?: CrossfaderCurve;
+    crossfader_speed?: CrossfaderSpeed;
+    crossfader_beats?: number | null;
   },
 ): Promise<{ updated: boolean; index: number; transition: TransitionSpec }> {
   return requestJson(
@@ -451,4 +460,44 @@ export function triggerExportJob(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+}
+
+function stageApiBase(projectName: string | null): string {
+  return projectName
+    ? `/api/projects/${encodeURIComponent(projectName)}/stage`
+    : '/api/stage';
+}
+
+export function getStageConfig(projectName: string | null): Promise<StageConfigResponse> {
+  return requestJson(`${stageApiBase(projectName)}/config`);
+}
+
+export function saveStageConfig(
+  projectName: string | null,
+  config: StageConfig,
+): Promise<StageConfigResponse> {
+  return requestJson(`${stageApiBase(projectName)}/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config }),
+  });
+}
+
+export function uploadStageLogo(
+  projectName: string | null,
+  file: File,
+): Promise<{ project_name: string | null; logo_url: string | null; size_bytes: number }> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return requestJson(`${stageApiBase(projectName)}/logo`, {
+    method: 'POST',
+    body: fd,
+  });
+}
+
+export async function deleteStageLogo(projectName: string | null): Promise<void> {
+  const res = await fetch(`${stageApiBase(projectName)}/logo`, { method: 'DELETE' });
+  if (!res.ok && res.status !== 204 && res.status !== 404) {
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
 }

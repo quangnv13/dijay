@@ -18,11 +18,14 @@ from dijay.api.deps import (
 from dijay.mixer.sampler import validate_sample_wav_path
 from dijay.models import (
     BaseTransitionType,
+    CrossfaderCurve,
+    CrossfaderSpeed,
     MasteringProfile,
     MixPlan,
     PlannerMode,
     PlanSource,
     SamplerEventSpec,
+    TrackBEntryMode,
     TransitionSpec,
     atomic_write_json,
     save_project,
@@ -37,6 +40,7 @@ from dijay.planner.cue_selector import (
 from dijay.planner.sequencer import (
     _total_bars_from_structure,
     build_mix_plan,
+    compute_next_min_cue_out_bar,
     validate_mix_plan,
 )
 
@@ -72,6 +76,10 @@ class TransitionPatchRequest(BaseModel):
     target_bpm: float | None = None
     bpm_stretch_a_pct: float | None = None
     bpm_stretch_b_pct: float | None = None
+    track_b_entry_mode: TrackBEntryMode | None = None
+    crossfader_curve: CrossfaderCurve | None = None
+    crossfader_speed: CrossfaderSpeed | None = None
+    crossfader_beats: float | None = Field(default=None, gt=0.0, le=64.0, allow_inf_nan=False)
     notes: str | None = None
     suggestions: list[dict[str, Any]] | None = None
     director_source: Literal["auto_script", "agent_director", "user_manual"] | None = None
@@ -162,7 +170,7 @@ def _enrich_plan_suggestions(
         if idx > 0:
             prev_tr = plan.transitions[idx - 1]
             if prev_tr.track_b_id == tr.track_a_id:
-                min_cue_out = int(prev_tr.cue_in_bar) + int(prev_tr.transition_bars)
+                min_cue_out = compute_next_min_cue_out_bar(prev_tr)
         bars_a = _total_bars_from_structure(da, structures.get(tr.track_a_id))
         bars_b = _total_bars_from_structure(db, structures.get(tr.track_b_id))
         suggs, hard, hard_reason = build_transition_suggestions(
@@ -322,7 +330,7 @@ def reorder_mix_plan(
         prev_combos.append(
             (spec.base_transition.value, tuple(fx.fx_type.value for fx in spec.fx_overlays))
         )
-        min_cue_out_bar = int(spec.cue_in_bar) + int(spec.transition_bars)
+        min_cue_out_bar = compute_next_min_cue_out_bar(spec)
 
     preserved_sampler_events = (
         [
@@ -493,6 +501,16 @@ def patch_transition(
             tr_dict["bpm_stretch_a_pct"] = float(body.bpm_stretch_a_pct)
         if body.bpm_stretch_b_pct is not None:
             tr_dict["bpm_stretch_b_pct"] = float(body.bpm_stretch_b_pct)
+        if body.track_b_entry_mode is not None:
+            tr_dict["track_b_entry_mode"] = TrackBEntryMode(body.track_b_entry_mode)
+        if body.crossfader_curve is not None:
+            tr_dict["crossfader_curve"] = CrossfaderCurve(body.crossfader_curve)
+        if body.crossfader_speed is not None:
+            tr_dict["crossfader_speed"] = CrossfaderSpeed(body.crossfader_speed)
+        if "crossfader_beats" in body.model_fields_set:
+            tr_dict["crossfader_beats"] = (
+                float(body.crossfader_beats) if body.crossfader_beats is not None else None
+            )
         if body.notes is not None:
             tr_dict["notes"] = body.notes
         if body.suggestions is not None:

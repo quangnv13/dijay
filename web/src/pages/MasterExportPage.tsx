@@ -19,9 +19,10 @@ import type { ExportStatusPayload, MasteringProfile } from '../types/dijay';
 
 interface Props {
   projectName: string;
+  syncRevision?: number;
 }
 
-export const MasterExportPage: React.FC<Props> = ({ projectName }) => {
+export const MasterExportPage: React.FC<Props> = ({ projectName, syncRevision = 0 }) => {
   const { t } = useI18n();
   const [profile, setProfile] = useState<MasteringProfile>('pa_club');
   const [referencePath, setReferencePath] = useState<string | null>(null);
@@ -50,6 +51,13 @@ export const MasterExportPage: React.FC<Props> = ({ projectName }) => {
   useEffect(() => {
     void loadExports();
   }, [loadExports]);
+
+  useEffect(() => {
+    if (syncRevision > 0) {
+      setAbCacheKey(Date.now());
+      void loadExports();
+    }
+  }, [syncRevision, loadExports]);
 
   const handleUploadReference = async (file: File | undefined) => {
     if (!file) return;

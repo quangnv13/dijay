@@ -34,6 +34,7 @@ from dijay.mixer.fx import (
     butter_lpf_f64,
     cosine_curves,
     cosine_fade_curve,
+    crossfader_curves,
     equal_power_curves,
     generate_impact_downlifter,
     generate_pitch_riser,
@@ -80,7 +81,10 @@ from dijay.mixer.stretch import (
 from dijay.mixer.transitions import (
     StemSet,
     TransitionRenderResult,
+    compute_swap_sample,
+    compute_transition_grid,
     render_transition,
+    resolve_crossfader_window,
     sub_cut_hpf,
 )
 
@@ -115,8 +119,11 @@ __all__ = [
     "apply_vocal_echo_out",
     "butter_hpf_f64",
     "butter_lpf_f64",
+    "compute_swap_sample",
+    "compute_transition_grid",
     "cosine_curves",
     "cosine_fade_curve",
+    "crossfader_curves",
     "ensure_stereo_f32",
     "equal_power_curves",
     "generate_impact_downlifter",
@@ -145,6 +152,7 @@ __all__ = [
     "render_transition",
     "render_transition_plot",
     "render_transition_preview",
+    "resolve_crossfader_window",
     "run_qc_for_project",
     "stretch_stems_to_bpm",
     "sub_cut_hpf",

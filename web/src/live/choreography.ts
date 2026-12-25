@@ -1,11 +1,14 @@
 import type {
   BaseTransitionType,
+  CrossfaderCurve,
+  CrossfaderSpeed,
   DeckId,
   FxOverlaySpec,
   LiveDeckPayload,
   LiveTimelineTrack,
   LiveTransitionWindow,
   SamplerEventSpec,
+  TrackBEntryMode,
 } from '../types/dijay';
 
 export type FxPadKey =
@@ -206,6 +209,200 @@ interface ResolvedSamplerHit {
   label: string;
 }
 
+export function resolveSwapSec(tr: LiveTransitionWindow): number {
+  if (typeof tr.swap_sec === 'number' && Number.isFinite(tr.swap_sec)) {
+    return clamp(tr.swap_sec, tr.start_sec, tr.end_sec);
+  }
+  const span = Math.max(0, tr.end_sec - tr.start_sec);
+  const bars = Math.max(1, Math.round(tr.transition_bars || 0));
+  if (bars >= 2) {
+    return tr.start_sec + span * (Math.floor(bars / 2) / bars);
+  }
+  return (tr.start_sec + tr.end_sec) * 0.5;
+}
+
+export function resolveCrossfaderWindowSec(
+  tr: LiveTransitionWindow,
+  swapSecInput?: number,
+): {
+  xfStartSec: number;
+  xfEndSec: number;
+  resolvedCurve: Exclude<CrossfaderCurve, 'auto'>;
+  effSpeed: Exclude<CrossfaderSpeed, 'auto'>;
+} {
+  const swapSec = swapSecInput ?? resolveSwapSec(tr);
+  const curve: CrossfaderCurve = tr.crossfader_curve ?? 'auto';
+  const speed: CrossfaderSpeed = tr.crossfader_speed ?? 'auto';
+  const cfBeats =
+    typeof tr.crossfader_beats === 'number' &&
+    Number.isFinite(tr.crossfader_beats) &&
+    tr.crossfader_beats > 0
+      ? tr.crossfader_beats
+      : null;
+
+  let effSpeed: Exclude<CrossfaderSpeed, 'auto'>;
+  if (speed !== 'auto') effSpeed = speed;
+  else if (cfBeats !== null) effSpeed = 'medium';
+  else if (curve === 'sharp_cut') effSpeed = 'instant';
+  else if (curve === 'fast_slam') effSpeed = 'slam';
+  else if (curve === 'smooth_cosine') effSpeed = 'slow';
+  else if (curve !== 'auto') effSpeed = 'medium';
+  else effSpeed = 'slow';
+
+  let resolvedCurve: Exclude<CrossfaderCurve, 'auto'>;
+  if (curve !== 'auto') resolvedCurve = curve;
+  else if (effSpeed === 'slow' || effSpeed === 'medium') resolvedCurve = 'equal_power';
+  else if (effSpeed === 'fast' || effSpeed === 'slam') resolvedCurve = 'fast_slam';
+  else if (effSpeed === 'instant') resolvedCurve = 'sharp_cut';
+  else resolvedCurve = 'equal_power';
+
+  if (
+    tr.resolved_crossfader_curve === 'smooth_cosine' ||
+    tr.resolved_crossfader_curve === 'equal_power' ||
+    tr.resolved_crossfader_curve === 'linear' ||
+    tr.resolved_crossfader_curve === 'fast_slam' ||
+    tr.resolved_crossfader_curve === 'sharp_cut'
+  ) {
+    resolvedCurve = tr.resolved_crossfader_curve;
+  }
+
+  if (
+    typeof tr.xf_start_sec === 'number' &&
+    typeof tr.xf_end_sec === 'number' &&
+    Number.isFinite(tr.xf_start_sec) &&
+    Number.isFinite(tr.xf_end_sec) &&
+    tr.xf_end_sec > tr.xf_start_sec
+  ) {
+    return {
+      xfStartSec: tr.xf_start_sec,
+      xfEndSec: tr.xf_end_sec,
+      resolvedCurve,
+      effSpeed,
+    };
+  }
+
+  const span = Math.max(0.01, tr.end_sec - tr.start_sec);
+  const beatSec = 60 / Math.max(60, tr.target_bpm || 136);
+  const fadeSec = 0.01;
+  const minWinSec = 64 / 44100;
+  const swRel = clamp(
+    swapSec - tr.start_sec,
+    Math.min(0.001, span * 0.5),
+    Math.max(0.001, span - 0.001),
+  );
+
+  let xfStartRel = 0;
+  let xfEndRel = span;
+
+  if (cfBeats !== null) {
+    const win = Math.max(Math.min(span, minWinSec), Math.min(span, cfBeats * beatSec));
+    if ((effSpeed === 'slam' || effSpeed === 'instant') && win <= swRel) {
+      xfEndRel = swRel;
+      xfStartRel = Math.max(0, xfEndRel - win);
+    } else {
+      xfStartRel = Math.max(0, Math.min(span - win, swRel - win * 0.5));
+      xfEndRel = Math.min(span, xfStartRel + win);
+    }
+  } else if (effSpeed === 'slow') {
+    xfStartRel = 0;
+    xfEndRel = span;
+  } else if (effSpeed === 'medium') {
+    const win = Math.min(span, Math.max(0.01, 8 * beatSec));
+    xfStartRel = Math.max(0, Math.min(span - win, swRel - win * 0.5));
+    xfEndRel = xfStartRel + win;
+  } else if (effSpeed === 'fast') {
+    const win = Math.min(span, Math.max(0.01, 2 * beatSec));
+    xfStartRel = Math.max(0, Math.min(span - win, swRel - win * 0.5));
+    xfEndRel = xfStartRel + win;
+  } else if (effSpeed === 'slam') {
+    const win = Math.min(swRel, Math.max(Math.min(swRel, 4 * fadeSec), 0.5 * beatSec));
+    xfStartRel = Math.max(0, swRel - win);
+    xfEndRel = swRel;
+  } else if (effSpeed === 'instant') {
+    const win = Math.min(swRel, Math.max(Math.min(swRel, minWinSec), 1.5 * fadeSec));
+    xfStartRel = Math.max(0, swRel - win);
+    xfEndRel = swRel;
+  }
+
+  if (xfEndRel <= xfStartRel) {
+    xfStartRel = Math.max(0, Math.min(span - 0.002, xfStartRel));
+    xfEndRel = Math.min(span, xfStartRel + 0.002);
+  }
+
+  return {
+    xfStartSec: tr.start_sec + xfStartRel,
+    xfEndSec: tr.start_sec + xfEndRel,
+    resolvedCurve,
+    effSpeed,
+  };
+}
+
+export function evalCrossfaderCurve(
+  u: number,
+  curve: CrossfaderCurve,
+  winDurSec: number,
+): { cfOut: number; cfIn: number; xfNorm: number } {
+  const uClamped = clamp(u, 0, 1);
+  const resolved = curve === 'auto' ? 'equal_power' : curve;
+
+  switch (resolved) {
+    case 'smooth_cosine': {
+      const cfIn = 0.5 * (1 - Math.cos(Math.PI * uClamped));
+      return { cfOut: 1 - cfIn, cfIn, xfNorm: cfIn };
+    }
+    case 'equal_power': {
+      return {
+        cfOut: Math.cos(0.5 * Math.PI * uClamped),
+        cfIn: Math.sin(0.5 * Math.PI * uClamped),
+        xfNorm: uClamped,
+      };
+    }
+    case 'linear': {
+      return {
+        cfOut: clamp(1 - uClamped, 0, 1),
+        cfIn: uClamped,
+        xfNorm: uClamped,
+      };
+    }
+    case 'fast_slam': {
+      const w = uClamped * uClamped * uClamped;
+      return {
+        cfOut: clamp(Math.cos(0.5 * Math.PI * w), 0, 1),
+        cfIn: clamp(Math.sin(0.5 * Math.PI * w), 0, 1),
+        xfNorm: w,
+      };
+    }
+    case 'sharp_cut': {
+      if (winDurSec <= 512 / 44100) {
+        return {
+          cfOut: Math.cos(0.5 * Math.PI * uClamped),
+          cfIn: Math.sin(0.5 * Math.PI * uClamped),
+          xfNorm: uClamped,
+        };
+      }
+      const edgeSec = Math.min(
+        winDurSec * 0.25,
+        Math.max(32 / 44100, Math.min(0.01, winDurSec / 16)),
+      );
+      const edgeRatio = clamp(edgeSec / Math.max(1e-4, winDurSec), 0.005, 0.25);
+      const eStart = 0.5 - edgeRatio * 0.5;
+      const eEnd = 0.5 + edgeRatio * 0.5;
+      if (uClamped < eStart) {
+        return { cfOut: 1, cfIn: 0, xfNorm: 0 };
+      }
+      if (uClamped > eEnd) {
+        return { cfOut: 0, cfIn: 1, xfNorm: 1 };
+      }
+      const eu = (uClamped - eStart) / Math.max(1e-6, eEnd - eStart);
+      return {
+        cfOut: Math.cos(0.5 * Math.PI * eu),
+        cfIn: Math.sin(0.5 * Math.PI * eu),
+        xfNorm: eu,
+      };
+    }
+  }
+}
+
 function resolveSamplerHits(payload: LiveDeckPayload): ResolvedSamplerHit[] {
   const hits: ResolvedSamplerHit[] = [];
 
@@ -215,7 +412,7 @@ function resolveSamplerHits(payload: LiveDeckPayload): ResolvedSamplerHit[] {
     const anchor = ev.anchor || 'transition_end';
     let baseSec = tr.end_sec;
     if (anchor === 'transition_start') baseSec = tr.start_sec;
-    else if (anchor === 'swap') baseSec = (tr.start_sec + tr.end_sec) * 0.5;
+    else if (anchor === 'swap') baseSec = resolveSwapSec(tr);
     const timeSec = Math.max(0, baseSec + (ev.beat_offset || 0) * beatSec);
     hits.push({
       timeSec,
@@ -241,7 +438,23 @@ function resolveSamplerHits(payload: LiveDeckPayload): ResolvedSamplerHit[] {
         const beatSec = 60 / bpm;
         const barOffset = Math.max(0, (ev.bar ?? 1) - 1) * 4;
         const beatInBar = Math.max(0, (ev.beat ?? 1) - 1);
-        const timeSec = track.entry_sec + (barOffset + beatInBar + (ev.beat_offset || 0)) * beatSec;
+        let trackStartSec = track.entry_sec;
+        if (track.index > 0) {
+          const entryTr =
+            payload.transitions.find((x) => x.index === track.index - 1) ??
+            payload.transitions[track.index - 1];
+          const entryMode =
+            track.track_b_entry_mode ?? entryTr?.track_b_entry_mode ?? 'transition_start';
+          if (entryMode === 'start_zero_at_swap') {
+            trackStartSec =
+              typeof track.swap_sec === 'number' && Number.isFinite(track.swap_sec)
+                ? track.swap_sec
+                : entryTr
+                  ? resolveSwapSec(entryTr)
+                  : track.entry_sec;
+          }
+        }
+        const timeSec = trackStartSec + (barOffset + beatInBar + (ev.beat_offset || 0)) * beatSec;
         hits.push({
           timeSec,
           padKey: mapSamplerSoundToPadKey(ev.sound),
@@ -491,78 +704,196 @@ export function computeLiveDeckState(
   const padSubLabel: Partial<Record<FxPadKey, string>> = {};
   const activeFxLabels: string[] = [];
 
+  let useExplicitGains = false;
+  let outGain = 1;
+  let inGain = 0;
+
   if (activeTransition) {
     const p = transitionProgress;
-    outStatus = 'MIXING';
-    inStatus = 'MIXING';
-    inPlatterSpeed = isPlaying ? 1 : 0;
+    const span = Math.max(0.25, activeTransition.end_sec - activeTransition.start_sec);
+    const swapSec = resolveSwapSec(activeTransition);
+    const swapProgress = clamp((swapSec - activeTransition.start_sec) / span, 0, 1);
+    const entryMode: TrackBEntryMode = activeTransition.track_b_entry_mode ?? 'transition_start';
+    const isAtSwap = entryMode !== 'transition_start';
+    const bEntered = !isAtSwap || t >= swapSec;
 
-    // Base transition choreography
-    switch (activeTransition.base_transition) {
-      case 'bass_swap': {
-        const blend = smoothstep(0.05, 0.95, p);
-        crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
-        outFader = 1 - smoothstep(0.65, 1.0, p) * 0.85;
-        inFader = smoothstep(0.0, 0.35, p);
-        // Classic DJ Bass Swap: incoming low starts cut (-0.95), snaps to 0 at p=0.5 while outgoing cuts!
-        const swap = smoothstep(0.44, 0.56, p);
-        outEq.low = -0.95 * swap;
-        inEq.low = -0.95 * (1 - swap);
-        outEq.mid = -0.25 * smoothstep(0.55, 0.95, p);
-        inEq.hi = -0.2 * (1 - smoothstep(0.0, 0.4, p));
-        break;
+    const cfCurve: CrossfaderCurve = activeTransition.crossfader_curve ?? 'auto';
+    const cfSpeed: CrossfaderSpeed = activeTransition.crossfader_speed ?? 'auto';
+    const cfBeats =
+      typeof activeTransition.crossfader_beats === 'number' &&
+      Number.isFinite(activeTransition.crossfader_beats) &&
+      activeTransition.crossfader_beats > 0
+        ? activeTransition.crossfader_beats
+        : null;
+    const isLegacyXf = cfCurve === 'auto' && cfSpeed === 'auto' && cfBeats === null;
+    const xfWin = resolveCrossfaderWindowSec(activeTransition, swapSec);
+
+    outStatus = 'MIXING';
+    inStatus = bEntered ? 'MIXING' : 'CUE READY';
+    inPlatterSpeed = bEntered && isPlaying ? 1 : 0;
+
+    const swapWindowLo = clamp(swapProgress - 0.06, 0, 1);
+    const swapWindowHi = clamp(swapProgress + 0.06, 0, 1);
+    const extSwapLo = clamp(swapProgress - 0.04, 0, 1);
+    const extSwapHi = clamp(swapProgress + 0.04, 0, 1);
+
+    if (isLegacyXf) {
+      // Legacy base transition choreography (100% backward-compatible when R3 fields are auto/unset)
+      switch (activeTransition.base_transition) {
+        case 'bass_swap': {
+          const blend = smoothstep(0.05, 0.95, p);
+          crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
+          outFader = 1 - smoothstep(0.65, 1.0, p) * 0.85;
+          inFader = smoothstep(0.0, 0.35, p);
+          // Classic DJ Bass Swap: incoming low starts cut (-0.95), snaps to 0 at swapProgress while outgoing cuts!
+          const swap = smoothstep(swapWindowLo, swapWindowHi, p);
+          outEq.low = -0.95 * swap;
+          inEq.low = -0.95 * (1 - swap);
+          outEq.mid = -0.25 * smoothstep(0.55, 0.95, p);
+          inEq.hi = -0.2 * (1 - smoothstep(0.0, 0.4, p));
+          break;
+        }
+        case 'drop_cut': {
+          // Build tension on outgoing, then SLAM crossfader at p ~ 0.85
+          const slam = smoothstep(0.82, 0.92, p);
+          crossfader = outDeck === 'A' ? -1 + 2 * slam : 1 - 2 * slam;
+          outFader = 1 - slam;
+          inFader = slam > 0.1 ? 1 : 0.15;
+          outEq.low = -0.75 * smoothstep(0.45, 0.84, p);
+          inEq.low = 0;
+          break;
+        }
+        case 'virtual_extended_mix': {
+          const blend = smoothstep(0.08, 0.92, p);
+          crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
+          outFader = 1 - smoothstep(0.55, 1.0, p);
+          inFader = smoothstep(0.0, 0.45, p);
+          const swap = smoothstep(extSwapLo, extSwapHi, p);
+          outEq.low = -0.9 * swap;
+          inEq.low = -0.9 * (1 - swap);
+          break;
+        }
+        case 'vocal_bridge_mashup': {
+          const blend = smoothstep(0.12, 0.88, p);
+          crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
+          outFader = 1 - smoothstep(0.7, 1.0, p);
+          inFader = smoothstep(0.0, 0.3, p);
+          // Carve mid slightly on incoming so outgoing vocal shines, then release
+          inEq.mid = -0.55 * (1 - smoothstep(0.6, 0.92, p));
+          outEq.low = -0.85 * smoothstep(0.2, 0.5, p);
+          inEq.low = -0.3 * (1 - smoothstep(0.35, 0.6, p));
+          break;
+        }
+        case 'drop_to_breakdown': {
+          const blend = smoothstep(0.2, 0.85, p);
+          crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
+          outFader = 1 - smoothstep(0.4, 0.9, p);
+          inFader = smoothstep(0.15, 0.65, p);
+          outEq.low = -0.85 * smoothstep(0.1, 0.5, p);
+          outEq.hi = -0.35 * smoothstep(0.3, 0.8, p);
+          break;
+        }
       }
-      case 'drop_cut': {
-        // Build tension on outgoing, then SLAM crossfader at p ~ 0.85
-        const slam = smoothstep(0.82, 0.92, p);
-        crossfader = outDeck === 'A' ? -1 + 2 * slam : 1 - 2 * slam;
-        outFader = 1 - slam;
-        inFader = slam > 0.1 ? 1 : 0.15;
-        outEq.low = -0.75 * smoothstep(0.45, 0.84, p);
+
+      if (isAtSwap) {
+        useExplicitGains = true;
+        const xfR = (crossfader + 1) * 0.5;
+        const xfL = 1 - xfR;
+        const xfOutW =
+          outDeck === 'A'
+            ? Math.sqrt(clamp(xfL * 1.4, 0, 1))
+            : Math.sqrt(clamp(xfR * 1.4, 0, 1));
+        outGain = clamp(outFader * xfOutW, 0, 1);
+      }
+    } else {
+      // R3 parameterized crossfader curve & speed (1:1 parity with transitions.py & fx.py)
+      useExplicitGains = true;
+      const winDur = Math.max(1e-4, xfWin.xfEndSec - xfWin.xfStartSec);
+      const u =
+        t <= xfWin.xfStartSec
+          ? 0
+          : t >= xfWin.xfEndSec
+            ? 1
+            : (t - xfWin.xfStartSec) / winDur;
+      const { cfOut, cfIn, xfNorm } = evalCrossfaderCurve(u, xfWin.resolvedCurve, winDur);
+
+      crossfader = outDeck === 'A' ? -1 + 2 * xfNorm : 1 - 2 * xfNorm;
+      outGain = cfOut;
+      inGain = cfIn;
+      outFader = 1;
+      inFader = t >= xfWin.xfStartSec ? 1 : 0;
+
+      switch (activeTransition.base_transition) {
+        case 'bass_swap': {
+          const swap = smoothstep(swapWindowLo, swapWindowHi, p);
+          outEq.low = -0.95 * swap;
+          if (!isAtSwap) inEq.low = -0.95 * (1 - swap);
+          outEq.mid = -0.25 * smoothstep(0.55, 0.95, p);
+          if (!isAtSwap) inEq.hi = -0.2 * (1 - smoothstep(0.0, 0.4, p));
+          break;
+        }
+        case 'virtual_extended_mix': {
+          const swap = smoothstep(extSwapLo, extSwapHi, p);
+          outEq.low = -0.9 * swap;
+          if (!isAtSwap) inEq.low = -0.9 * (1 - swap);
+          break;
+        }
+        case 'drop_cut': {
+          outEq.low = -0.75 * smoothstep(clamp(swapProgress - 0.35, 0, 1), Math.max(0.05, swapProgress), p);
+          break;
+        }
+        case 'vocal_bridge_mashup': {
+          outEq.low = -0.85 * smoothstep(0.2, 0.5, p);
+          if (!isAtSwap) {
+            inEq.mid = -0.55 * (1 - smoothstep(0.6, 0.92, p));
+            inEq.low = -0.3 * (1 - smoothstep(0.35, 0.6, p));
+          }
+          break;
+        }
+        case 'drop_to_breakdown': {
+          outEq.low = -0.85 * smoothstep(0.1, 0.5, p);
+          outEq.hi = -0.35 * smoothstep(0.3, 0.8, p);
+          break;
+        }
+      }
+    }
+
+    // R2: Enforce Track B entry hold / clean launch at swap_sec across ALL base transitions
+    if (isAtSwap) {
+      if (!bEntered) {
+        inStatus = 'CUE READY';
+        inPlatterSpeed = 0;
+        inFader = 0;
+        inEq.hi = 0;
+        inEq.mid = 0;
         inEq.low = 0;
-        break;
-      }
-      case 'virtual_extended_mix': {
-        const blend = smoothstep(0.08, 0.92, p);
-        crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
-        outFader = 1 - smoothstep(0.55, 1.0, p);
-        inFader = smoothstep(0.0, 0.45, p);
-        const swap = smoothstep(0.46, 0.54, p);
-        outEq.low = -0.9 * swap;
-        inEq.low = -0.9 * (1 - swap);
-        break;
-      }
-      case 'vocal_bridge_mashup': {
-        const blend = smoothstep(0.12, 0.88, p);
-        crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
-        outFader = 1 - smoothstep(0.7, 1.0, p);
-        inFader = smoothstep(0.0, 0.3, p);
-        // Carve mid slightly on incoming so outgoing vocal shines, then release
-        inEq.mid = -0.55 * (1 - smoothstep(0.6, 0.92, p));
-        outEq.low = -0.85 * smoothstep(0.2, 0.5, p);
-        inEq.low = -0.3 * (1 - smoothstep(0.35, 0.6, p));
-        break;
-      }
-      case 'drop_to_breakdown': {
-        const blend = smoothstep(0.2, 0.85, p);
-        crossfader = outDeck === 'A' ? -1 + 2 * blend : 1 - 2 * blend;
-        outFader = 1 - smoothstep(0.4, 0.9, p);
-        inFader = smoothstep(0.15, 0.65, p);
-        outEq.low = -0.85 * smoothstep(0.1, 0.5, p);
-        outEq.hi = -0.35 * smoothstep(0.3, 0.8, p);
-        break;
+        inGain = 0;
+      } else {
+        inStatus = 'MIXING';
+        inPlatterSpeed = isPlaying ? 1 : 0;
+        inFader = 1;
+        inEq.hi = 0;
+        inEq.mid = 0;
+        inEq.low = 0;
+        inGain = 1;
       }
     }
 
     // FX overlays choreography
     const overlays = activeTransition.fx_overlays || [];
+    const usePreSwapFx = !isLegacyXf && xfWin.xfEndSec <= swapSec;
+    const preSwapStart = Math.max(activeTransition.start_sec, swapSec - 4 * beatDur);
+    const preSwapFxSweep =
+      usePreSwapFx && t < swapSec && swapSec > preSwapStart
+        ? Math.sin(clamp((t - preSwapStart) / (swapSec - preSwapStart), 0, 1) * Math.PI)
+        : 0;
 
     const filterFx = findOverlay(overlays, 'filter_sweep');
     if (filterFx) {
       const dir = String(filterFx.params?.direction || 'hpf_up');
-      const sweep = Math.sin(p * Math.PI);
+      const sweep = usePreSwapFx ? preSwapFxSweep : Math.sin(p * Math.PI);
       outFilter = dir.includes('lpf') ? -0.85 * sweep : 0.85 * sweep;
-      padIntensity.filter_sweep = clamp(0.35 + 0.65 * sweep, 0, 1);
+      padIntensity.filter_sweep = sweep > 0 ? clamp(0.35 + 0.65 * sweep, 0, 1) : 0;
       padSubLabel.filter_sweep = dir.includes('lpf') ? 'LPF' : 'HPF';
       activeFxLabels.push(dir.includes('lpf') ? 'LPF SWEEP' : 'HPF SWEEP');
     }
@@ -611,8 +942,8 @@ export function computeLiveDeckState(
 
     const reverbFx = findOverlay(overlays, 'reverb_wash');
     if (reverbFx) {
-      const wash = Math.sin(p * Math.PI);
-      padIntensity.reverb_wash = clamp(0.35 + 0.65 * wash, 0, 1);
+      const wash = usePreSwapFx ? preSwapFxSweep : Math.sin(p * Math.PI);
+      padIntensity.reverb_wash = wash > 0 ? clamp(0.35 + 0.65 * wash, 0, 1) : 0;
       activeFxLabels.push('REVERB WASH');
     }
 
@@ -736,15 +1067,35 @@ export function computeLiveDeckState(
     const platterSpeed = isOut ? outPlatterSpeed : inPlatterSpeed;
     const status = isOut ? outStatus : inStatus;
     const xfWeight = deck === 'A' ? Math.sqrt(clamp(xfLeft * 1.4, 0, 1)) : Math.sqrt(clamp(xfRight * 1.4, 0, 1));
-    const levelWeight = isPlaying ? clamp(fader * xfWeight, 0, 1) : 0;
+    const levelWeight = isPlaying
+      ? activeTransition && useExplicitGains
+        ? clamp(isOut ? outGain : inGain, 0, 1)
+        : clamp(fader * xfWeight, 0, 1)
+      : 0;
 
     let elapsed = 0;
     let remaining = 0;
     let progress = 0;
     if (track) {
-      const trackDur = Math.max(1, track.end_sec - track.entry_sec);
-      if (t >= track.entry_sec) {
-        elapsed = clamp(t - track.entry_sec, 0, trackDur);
+      let effectiveStartSec = track.entry_sec;
+      if (track.index > 0) {
+        const entryTr =
+          transitions.find((x) => x.index === track.index - 1) ??
+          transitions[track.index - 1];
+        const entryMode =
+          track.track_b_entry_mode ?? entryTr?.track_b_entry_mode ?? 'transition_start';
+        if (entryMode !== 'transition_start') {
+          effectiveStartSec =
+            typeof track.swap_sec === 'number' && Number.isFinite(track.swap_sec)
+              ? track.swap_sec
+              : entryTr
+                ? resolveSwapSec(entryTr)
+                : track.entry_sec;
+        }
+      }
+      const trackDur = Math.max(1, track.end_sec - effectiveStartSec);
+      if (t >= effectiveStartSec) {
+        elapsed = clamp(t - effectiveStartSec, 0, trackDur);
         remaining = Math.max(0, track.end_sec - t);
         progress = clamp(elapsed / trackDur, 0, 1);
       } else {

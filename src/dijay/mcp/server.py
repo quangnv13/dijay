@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,13 @@ from typing import Any
 import soundfile as sf
 from mcp.server.fastmcp import FastMCP
 
+from dijay.api.events import track_agent_activity
 from dijay.config import DijaySettings, ProjectPaths, get_settings
 from dijay.mixer.stretch import STEM_NAMES
 from dijay.models import (
     BaseTransitionType,
+    CrossfaderCurve,
+    CrossfaderSpeed,
     FxOverlayType,
     MixPlan,
     PlanSource,
@@ -23,6 +27,7 @@ from dijay.models import (
     SamplerAnchor,
     SamplerEventSpec,
     SamplerSoundType,
+    TrackBEntryMode,
     TrackDossier,
     atomic_write_json,
     load_project,
@@ -217,46 +222,52 @@ def dijay_set_mix_plan(project: str, plan: dict[str, Any]) -> dict[str, Any]:
     """Validate and atomically persist a full MixPlan JSON payload to mix_plan.json."""
     with contextlib.redirect_stdout(sys.stderr):
         cfg, paths, state = _load_project_context(project)
-        dossiers, structures = _load_all_dossiers_and_structures(paths, state)
-        payload = dict(plan)
-        if not payload.get("project_name"):
-            payload["project_name"] = state.project_name
-        # Stamp Agent Director provenance unless explicitly provided
-        payload.setdefault("plan_source", PlanSource.AGENT_DIRECTOR.value)
-        if isinstance(payload.get("transitions"), list):
-            stamped_trs: list[Any] = []
-            for raw_tr in payload["transitions"]:
-                if isinstance(raw_tr, dict):
-                    tr_copy = dict(raw_tr)
-                    tr_copy.setdefault("director_source", PlanSource.AGENT_DIRECTOR.value)
-                    if isinstance(tr_copy.get("suggestions"), list):
-                        tr_copy["suggestions"] = [
-                            {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
-                            if isinstance(s, dict)
-                            else s
-                            for s in tr_copy["suggestions"]
-                        ]
-                    stamped_trs.append(tr_copy)
-                else:
-                    stamped_trs.append(raw_tr)
-            payload["transitions"] = stamped_trs
-        mix_plan = MixPlan.model_validate(payload)
-        validate_mix_plan(
-            mix_plan,
-            dossiers=dossiers,
-            settings=cfg,
-            structures=structures,
-            project_root=paths.root,
-        )
-        mix_plan.updated_at = utc_now()
-        atomic_write_json(paths.mix_plan_json, mix_plan)
-        state.mix_plan_path = str(paths.mix_plan_json)
-        save_project(paths.project_json, state)
-        return {
-            "saved": True,
-            "mix_plan_path": str(paths.mix_plan_json),
-            **mix_plan.model_dump(mode="json"),
-        }
+        with track_agent_activity(
+            paths.root,
+            tool="dijay_set_mix_plan",
+            action="plan_save",
+            message="Updating mix plan",
+        ):
+            dossiers, structures = _load_all_dossiers_and_structures(paths, state)
+            payload = dict(plan)
+            if not payload.get("project_name"):
+                payload["project_name"] = state.project_name
+            # Stamp Agent Director provenance unless explicitly provided
+            payload.setdefault("plan_source", PlanSource.AGENT_DIRECTOR.value)
+            if isinstance(payload.get("transitions"), list):
+                stamped_trs: list[Any] = []
+                for raw_tr in payload["transitions"]:
+                    if isinstance(raw_tr, dict):
+                        tr_copy = dict(raw_tr)
+                        tr_copy.setdefault("director_source", PlanSource.AGENT_DIRECTOR.value)
+                        if isinstance(tr_copy.get("suggestions"), list):
+                            tr_copy["suggestions"] = [
+                                {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
+                                if isinstance(s, dict)
+                                else s
+                                for s in tr_copy["suggestions"]
+                            ]
+                        stamped_trs.append(tr_copy)
+                    else:
+                        stamped_trs.append(raw_tr)
+                payload["transitions"] = stamped_trs
+            mix_plan = MixPlan.model_validate(payload)
+            validate_mix_plan(
+                mix_plan,
+                dossiers=dossiers,
+                settings=cfg,
+                structures=structures,
+                project_root=paths.root,
+            )
+            mix_plan.updated_at = utc_now()
+            atomic_write_json(paths.mix_plan_json, mix_plan)
+            state.mix_plan_path = str(paths.mix_plan_json)
+            save_project(paths.project_json, state)
+            return {
+                "saved": True,
+                "mix_plan_path": str(paths.mix_plan_json),
+                **mix_plan.model_dump(mode="json"),
+            }
 
 
 @mcp.tool()
@@ -274,87 +285,129 @@ def dijay_update_transition(
     notes: str | None = None,
     suggestions: list[dict[str, Any]] | None = None,
     sampler_events: list[dict[str, Any]] | None = None,
+    track_b_entry_mode: str | None = None,
+    crossfader_curve: str | None = None,
+    crossfader_speed: str | None = None,
+    crossfader_beats: float | None = None,
+    clear_crossfader_beats: bool = False,
 ) -> dict[str, Any]:
-    """Update a single transition in mix_plan.json after validating all safety invariants."""
+    """Update a single transition in mix_plan.json after validating all safety invariants.
+
+    Supports updating base_transition, fx_overlays, cue points/shifts, transition_bars,
+    target_bpm, notes, suggestions, sampler_events, track_b_entry_mode
+    (transition_start | cue_in_at_swap | start_zero_at_swap), crossfader_curve,
+    crossfader_speed, crossfader_beats in (0, 64], and clear_crossfader_beats=True
+    (mutually exclusive with crossfader_beats) to reset crossfader_beats to None.
+    """
     with contextlib.redirect_stdout(sys.stderr):
         cfg, paths, state = _load_project_context(project)
-        if not paths.mix_plan_json.is_file():
-            raise FileNotFoundError(
-                f"mix_plan.json not found for project '{project}' at {paths.mix_plan_json}"
-            )
-        plan = MixPlan.model_validate_json(paths.mix_plan_json.read_text(encoding="utf-8"))
-        if index < 0 or index >= len(plan.transitions):
-            raise IndexError(
-                f"Transition index {index} out of range (0..{max(0, len(plan.transitions) - 1)})"
-            )
-
-        dossiers, structures = _load_all_dossiers_and_structures(paths, state)
-        current = plan.transitions[index]
-        tr_dict = current.model_dump(mode="python")
-
-        if base_transition is not None:
-            tr_dict["base_transition"] = BaseTransitionType(base_transition)
-        if fx_overlays is not None:
-            tr_dict["fx_overlays"] = fx_overlays
-        if cue_out_shift_bars is not None:
-            tr_dict["cue_out_bar"] = int(current.cue_out_bar) + int(cue_out_shift_bars)
-        elif cue_out_bar is not None:
-            tr_dict["cue_out_bar"] = int(cue_out_bar)
-        if cue_in_shift_bars is not None:
-            tr_dict["cue_in_bar"] = int(current.cue_in_bar) + int(cue_in_shift_bars)
-        elif cue_in_bar is not None:
-            tr_dict["cue_in_bar"] = int(cue_in_bar)
-        if transition_bars is not None:
-            tr_dict["transition_bars"] = int(transition_bars)
-        if target_bpm is not None:
-            new_bpm = float(target_bpm)
-            tr_dict["target_bpm"] = new_bpm
-            if current.track_a_id in dossiers:
-                tr_dict["bpm_stretch_a_pct"] = compute_bpm_stretch_pct(
-                    float(dossiers[current.track_a_id].bpm), new_bpm
+        with track_agent_activity(
+            paths.root,
+            tool="dijay_update_transition",
+            action="transition_update",
+            message=f"Updating transition #{index + 1}",
+            transition_index=index,
+        ):
+            if not paths.mix_plan_json.is_file():
+                raise FileNotFoundError(
+                    f"mix_plan.json not found for project '{project}' at {paths.mix_plan_json}"
                 )
-            if current.track_b_id in dossiers:
-                tr_dict["bpm_stretch_b_pct"] = compute_bpm_stretch_pct(
-                    float(dossiers[current.track_b_id].bpm), new_bpm
+            plan = MixPlan.model_validate_json(paths.mix_plan_json.read_text(encoding="utf-8"))
+            if index < 0 or index >= len(plan.transitions):
+                raise IndexError(
+                    f"Transition index {index} out of range (0..{max(0, len(plan.transitions) - 1)})"
                 )
-        if notes is not None:
-            tr_dict["notes"] = notes
-        if suggestions is not None:
-            tr_dict["suggestions"] = [
-                {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
-                if isinstance(s, dict)
-                else s
-                for s in suggestions
-            ]
-        if sampler_events is not None:
-            validated_evs = [SamplerEventSpec.model_validate(ev) for ev in sampler_events]
-            tr_dict["sampler_events"] = [ev.model_dump(mode="python") for ev in validated_evs]
-        tr_dict["director_source"] = PlanSource.AGENT_DIRECTOR
 
-        new_transitions = list(plan.transitions)
-        new_transitions[index] = type(current).model_validate(tr_dict)
-        updated_plan = plan.model_copy(
-            update={
-                "transitions": new_transitions,
-                "plan_source": PlanSource.AGENT_DIRECTOR,
-                "updated_at": utc_now(),
+            dossiers, structures = _load_all_dossiers_and_structures(paths, state)
+            current = plan.transitions[index]
+            tr_dict = current.model_dump(mode="python")
+
+            if base_transition is not None:
+                tr_dict["base_transition"] = BaseTransitionType(base_transition)
+            if fx_overlays is not None:
+                tr_dict["fx_overlays"] = fx_overlays
+            if cue_out_shift_bars is not None:
+                tr_dict["cue_out_bar"] = int(current.cue_out_bar) + int(cue_out_shift_bars)
+            elif cue_out_bar is not None:
+                tr_dict["cue_out_bar"] = int(cue_out_bar)
+            if cue_in_shift_bars is not None:
+                tr_dict["cue_in_bar"] = int(current.cue_in_bar) + int(cue_in_shift_bars)
+            elif cue_in_bar is not None:
+                tr_dict["cue_in_bar"] = int(cue_in_bar)
+            if transition_bars is not None:
+                tr_dict["transition_bars"] = int(transition_bars)
+            if target_bpm is not None:
+                new_bpm = float(target_bpm)
+                tr_dict["target_bpm"] = new_bpm
+                if current.track_a_id in dossiers:
+                    tr_dict["bpm_stretch_a_pct"] = compute_bpm_stretch_pct(
+                        float(dossiers[current.track_a_id].bpm), new_bpm
+                    )
+                if current.track_b_id in dossiers:
+                    tr_dict["bpm_stretch_b_pct"] = compute_bpm_stretch_pct(
+                        float(dossiers[current.track_b_id].bpm), new_bpm
+                    )
+            if notes is not None:
+                tr_dict["notes"] = notes
+            if suggestions is not None:
+                tr_dict["suggestions"] = [
+                    {**s, "source": s.get("source") or PlanSource.AGENT_DIRECTOR.value}
+                    if isinstance(s, dict)
+                    else s
+                    for s in suggestions
+                ]
+            if sampler_events is not None:
+                validated_evs = [SamplerEventSpec.model_validate(ev) for ev in sampler_events]
+                tr_dict["sampler_events"] = [ev.model_dump(mode="python") for ev in validated_evs]
+            if track_b_entry_mode is not None:
+                tr_dict["track_b_entry_mode"] = TrackBEntryMode(track_b_entry_mode)
+            if crossfader_curve is not None:
+                tr_dict["crossfader_curve"] = CrossfaderCurve(crossfader_curve)
+            if crossfader_speed is not None:
+                tr_dict["crossfader_speed"] = CrossfaderSpeed(crossfader_speed)
+            if clear_crossfader_beats and crossfader_beats is not None:
+                raise ValueError(
+                    "Cannot specify both crossfader_beats and clear_crossfader_beats=True"
+                )
+            if clear_crossfader_beats:
+                tr_dict["crossfader_beats"] = None
+            elif crossfader_beats is not None:
+                if isinstance(crossfader_beats, bool):
+                    raise ValueError(
+                        f"crossfader_beats must be a finite number in (0, 64], got {crossfader_beats!r}"
+                    )
+                beats_val = float(crossfader_beats)
+                if not math.isfinite(beats_val) or beats_val <= 0.0 or beats_val > 64.0:
+                    raise ValueError(
+                        f"crossfader_beats must be finite and in (0, 64], got {crossfader_beats!r}"
+                    )
+                tr_dict["crossfader_beats"] = beats_val
+            tr_dict["director_source"] = PlanSource.AGENT_DIRECTOR
+
+            new_transitions = list(plan.transitions)
+            new_transitions[index] = type(current).model_validate(tr_dict)
+            updated_plan = plan.model_copy(
+                update={
+                    "transitions": new_transitions,
+                    "plan_source": PlanSource.AGENT_DIRECTOR,
+                    "updated_at": utc_now(),
+                }
+            )
+            validate_mix_plan(
+                updated_plan,
+                dossiers=dossiers,
+                settings=cfg,
+                structures=structures,
+                project_root=paths.root,
+            )
+            atomic_write_json(paths.mix_plan_json, updated_plan)
+
+            updated_tr = updated_plan.transitions[index]
+            return {
+                "updated": True,
+                "index": index,
+                "transition": updated_tr.model_dump(mode="json"),
             }
-        )
-        validate_mix_plan(
-            updated_plan,
-            dossiers=dossiers,
-            settings=cfg,
-            structures=structures,
-            project_root=paths.root,
-        )
-        atomic_write_json(paths.mix_plan_json, updated_plan)
-
-        updated_tr = updated_plan.transitions[index]
-        return {
-            "updated": True,
-            "index": index,
-            "transition": updated_tr.model_dump(mode="json"),
-        }
 
 
 _BASE_TRANSITION_CATALOG: list[dict[str, str]] = [
@@ -635,15 +688,112 @@ _SAMPLER_CATALOG: list[dict[str, Any]] = [
 ]
 
 
+_TRACK_B_ENTRY_MODE_CATALOG: list[dict[str, str]] = [
+    {
+        "id": TrackBEntryMode.AT_TRANSITION_START.value,
+        "label": "At Transition Start (Legacy Blend)",
+        "description": "Default mode: Track B begins at transition start; half-transition swaps or blends enter on the grid.",
+    },
+    {
+        "id": TrackBEntryMode.CUE_IN_AT_SWAP.value,
+        "label": "Cue In at Swap Point",
+        "description": "Holds Track B silent until swap_sample, then starts Track B cleanly from cue_in_bar.",
+    },
+    {
+        "id": TrackBEntryMode.START_ZERO_AT_SWAP.value,
+        "label": "Start from 0.00s at Swap Point",
+        "description": "Holds Track B silent until swap_sample, then starts Track B from 0.00s to preserve its full intro.",
+    },
+]
+
+_CROSSFADER_CURVE_CATALOG: list[dict[str, str]] = [
+    {
+        "id": CrossfaderCurve.AUTO.value,
+        "label": "Auto (Transition Default)",
+        "description": "Uses the legacy curve for the selected base_transition unless overridden by speed/beats.",
+    },
+    {
+        "id": CrossfaderCurve.SMOOTH_COSINE.value,
+        "label": "Smooth Cosine",
+        "description": "Gentle S-curve blend (0.5 * (1 +/- cos(pi * t))) for long atmospheric mixes.",
+    },
+    {
+        "id": CrossfaderCurve.EQUAL_POWER.value,
+        "label": "Equal Power",
+        "description": "Constant-power cos/sin crossfade keeping perceived club energy steady.",
+    },
+    {
+        "id": CrossfaderCurve.LINEAR.value,
+        "label": "Linear",
+        "description": "Straight 1 - t / t crossfade for predictable level balancing.",
+    },
+    {
+        "id": CrossfaderCurve.FAST_SLAM.value,
+        "label": "Fast Slam",
+        "description": "Asymmetric hold followed by a steep late slam into Track B.",
+    },
+    {
+        "id": CrossfaderCurve.SHARP_CUT.value,
+        "label": "Sharp Cut",
+        "description": "Near-step cut with a micro anti-click edge for instant flicks and drop cuts.",
+    },
+]
+
+_CROSSFADER_SPEED_CATALOG: list[dict[str, str]] = [
+    {
+        "id": CrossfaderSpeed.AUTO.value,
+        "label": "Auto",
+        "description": "Default timing determined by the base transition or selected curve.",
+    },
+    {
+        "id": CrossfaderSpeed.SLOW.value,
+        "label": "Slow (Full Window)",
+        "description": "Sweeps across the entire transition overlap window (100% of overlap_n).",
+    },
+    {
+        "id": CrossfaderSpeed.MEDIUM.value,
+        "label": "Medium (~8 Beats)",
+        "description": "Balanced club crossfade spanning ~8 beats (2 bars) centered on swap_sample.",
+    },
+    {
+        "id": CrossfaderSpeed.FAST.value,
+        "label": "Fast (~2 Beats)",
+        "description": "Snappy 2-beat crossfade centered around swap_sample.",
+    },
+    {
+        "id": CrossfaderSpeed.SLAM.value,
+        "label": "Slam (~0.5 Beat)",
+        "description": "High-impact ~0.5-beat slam ending sharply at swap_sample.",
+    },
+    {
+        "id": CrossfaderSpeed.INSTANT.value,
+        "label": "Instant (~15 ms Flick)",
+        "description": "Near-instantaneous ~15 ms crossfader flick ending at swap_sample.",
+    },
+]
+
+
 @mcp.tool()
 def dijay_list_fx_catalog() -> dict[str, Any]:
-    """List all 5 Base Transitions, all 17 FX Overlays (with parameter schemas), and all 10 Sampler Presets."""
+    """List Base Transitions, FX Overlays, Sampler Presets/Anchors, Track B Entry Modes, and Crossfader Curve/Speed schemas."""
     with contextlib.redirect_stdout(sys.stderr):
         return {
             "base_transitions": list(_BASE_TRANSITION_CATALOG),
             "fx_overlays": list(_FX_OVERLAY_CATALOG),
             "sampler_sounds": list(_SAMPLER_CATALOG),
             "sampler_anchors": [a.value for a in SamplerAnchor],
+            "track_b_entry_modes": list(_TRACK_B_ENTRY_MODE_CATALOG),
+            "crossfader_curves": list(_CROSSFADER_CURVE_CATALOG),
+            "crossfader_speeds": list(_CROSSFADER_SPEED_CATALOG),
+            "crossfader_beats": {
+                "type": "float",
+                "nullable": True,
+                "default": None,
+                "gt": 0.0,
+                "le": 64.0,
+                "bounds": "(0, 64]",
+                "description": "Optional explicit crossfader sweep duration in beats (finite, 0 < beats <= 64).",
+            },
         }
 
 
@@ -694,57 +844,68 @@ def dijay_set_sampler_events(
     """Validate and set beat-synced DJ sampler events on a single transition or on the full MixPlan."""
     with contextlib.redirect_stdout(sys.stderr):
         cfg, paths, state = _load_project_context(project)
-        if not paths.mix_plan_json.is_file():
-            raise FileNotFoundError(
-                f"mix_plan.json not found for project '{project}' at {paths.mix_plan_json}"
-            )
-        plan = MixPlan.model_validate_json(paths.mix_plan_json.read_text(encoding="utf-8"))
-        dossiers, structures = _load_all_dossiers_and_structures(paths, state)
-        validated_events = [SamplerEventSpec.model_validate(ev) for ev in sampler_events]
-
-        if transition_index is not None:
-            if transition_index < 0 or transition_index >= len(plan.transitions):
-                raise IndexError(
-                    f"Transition index {transition_index} out of range (0..{max(0, len(plan.transitions) - 1)})"
+        with track_agent_activity(
+            paths.root,
+            tool="dijay_set_sampler_events",
+            action="sampler_update",
+            message=(
+                f"Updating sampler events on transition #{transition_index + 1}"
+                if transition_index is not None
+                else "Updating set-wide sampler events"
+            ),
+            transition_index=transition_index,
+        ):
+            if not paths.mix_plan_json.is_file():
+                raise FileNotFoundError(
+                    f"mix_plan.json not found for project '{project}' at {paths.mix_plan_json}"
                 )
-            new_transitions = list(plan.transitions)
-            cur_tr = new_transitions[transition_index]
-            new_transitions[transition_index] = cur_tr.model_copy(
-                update={
-                    "sampler_events": validated_events,
-                    "director_source": PlanSource.AGENT_DIRECTOR,
-                }
-            )
-            updated_plan = plan.model_copy(
-                update={
-                    "transitions": new_transitions,
-                    "plan_source": PlanSource.AGENT_DIRECTOR,
-                    "updated_at": utc_now(),
-                }
-            )
-        else:
-            updated_plan = plan.model_copy(
-                update={
-                    "sampler_events": validated_events,
-                    "plan_source": PlanSource.AGENT_DIRECTOR,
-                    "updated_at": utc_now(),
-                }
-            )
+            plan = MixPlan.model_validate_json(paths.mix_plan_json.read_text(encoding="utf-8"))
+            dossiers, structures = _load_all_dossiers_and_structures(paths, state)
+            validated_events = [SamplerEventSpec.model_validate(ev) for ev in sampler_events]
 
-        validate_mix_plan(
-            updated_plan,
-            dossiers=dossiers,
-            settings=cfg,
-            structures=structures,
-            project_root=paths.root,
-        )
-        atomic_write_json(paths.mix_plan_json, updated_plan)
-        return {
-            "updated": True,
-            "transition_index": transition_index,
-            "sampler_events": [ev.model_dump(mode="json") for ev in validated_events],
-            "mix_plan_path": str(paths.mix_plan_json),
-        }
+            if transition_index is not None:
+                if transition_index < 0 or transition_index >= len(plan.transitions):
+                    raise IndexError(
+                        f"Transition index {transition_index} out of range (0..{max(0, len(plan.transitions) - 1)})"
+                    )
+                new_transitions = list(plan.transitions)
+                cur_tr = new_transitions[transition_index]
+                new_transitions[transition_index] = cur_tr.model_copy(
+                    update={
+                        "sampler_events": validated_events,
+                        "director_source": PlanSource.AGENT_DIRECTOR,
+                    }
+                )
+                updated_plan = plan.model_copy(
+                    update={
+                        "transitions": new_transitions,
+                        "plan_source": PlanSource.AGENT_DIRECTOR,
+                        "updated_at": utc_now(),
+                    }
+                )
+            else:
+                updated_plan = plan.model_copy(
+                    update={
+                        "sampler_events": validated_events,
+                        "plan_source": PlanSource.AGENT_DIRECTOR,
+                        "updated_at": utc_now(),
+                    }
+                )
+
+            validate_mix_plan(
+                updated_plan,
+                dossiers=dossiers,
+                settings=cfg,
+                structures=structures,
+                project_root=paths.root,
+            )
+            atomic_write_json(paths.mix_plan_json, updated_plan)
+            return {
+                "updated": True,
+                "transition_index": transition_index,
+                "sampler_events": [ev.model_dump(mode="json") for ev in validated_events],
+                "mix_plan_path": str(paths.mix_plan_json),
+            }
 
 
 @mcp.tool()
@@ -758,17 +919,24 @@ def dijay_render_preview(
 
     with contextlib.redirect_stdout(sys.stderr):
         cfg, paths, state = _load_project_context(project)
-        meta, qc_res = render_transition_preview(
-            paths,
+        with track_agent_activity(
+            paths.root,
+            tool="dijay_render_preview",
+            action="preview_render",
+            message=f"Rendering preview #{index + 1}",
             transition_index=index,
-            state=state,
-            settings=cfg,
-            run_qc=run_qc,
-        )
-        return {
-            **meta.model_dump(mode="json"),
-            "qc": qc_res.model_dump(mode="json") if qc_res is not None else None,
-        }
+        ):
+            meta, qc_res = render_transition_preview(
+                paths,
+                transition_index=index,
+                state=state,
+                settings=cfg,
+                run_qc=run_qc,
+            )
+            return {
+                **meta.model_dump(mode="json"),
+                "qc": qc_res.model_dump(mode="json") if qc_res is not None else None,
+            }
 
 
 @mcp.tool()
@@ -778,8 +946,15 @@ def dijay_qc_transition(project: str, index: int = 0) -> dict[str, Any]:
 
     with contextlib.redirect_stdout(sys.stderr):
         cfg, paths, _state = _load_project_context(project)
-        results = run_qc_for_project(paths, index=index, settings=cfg)
-        return results[0].model_dump(mode="json")
+        with track_agent_activity(
+            paths.root,
+            tool="dijay_qc_transition",
+            action="qc_check",
+            message=f"Running Auto-QC on transition #{index + 1}",
+            transition_index=index,
+        ):
+            results = run_qc_for_project(paths, index=index, settings=cfg)
+            return results[0].model_dump(mode="json")
 
 
 def _needs_full_render(paths: ProjectPaths, state: ProjectState) -> bool:
@@ -835,18 +1010,24 @@ def dijay_render_master(
     with contextlib.redirect_stdout(sys.stderr):
         _silence_matchering()
         cfg, paths, state = _load_project_context(project)
-        if _needs_full_render(paths, state):
-            render_full_mix(project=project, settings=cfg, state=state)
-        manifest = master_and_export(
-            project=project,
-            profile=profile,
-            reference=reference,
-            mp3=mp3,
-            ab=ab,
-            blend=blend,
-            settings=cfg,
-        )
-        return manifest.model_dump(mode="json")
+        with track_agent_activity(
+            paths.root,
+            tool="dijay_render_master",
+            action="master_render",
+            message=f"Rendering & mastering set ({profile or 'pa_club'})",
+        ):
+            if _needs_full_render(paths, state):
+                render_full_mix(project=project, settings=cfg, state=state)
+            manifest = master_and_export(
+                project=project,
+                profile=profile,
+                reference=reference,
+                mp3=mp3,
+                ab=ab,
+                blend=blend,
+                settings=cfg,
+            )
+            return manifest.model_dump(mode="json")
 
 
 def main() -> None:

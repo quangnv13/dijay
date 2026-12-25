@@ -32,11 +32,13 @@ from dijay.master.reference import (
     apply_reference_mastering,
 )
 from dijay.master.stem_dsp import measure_true_peak_2xn_dbtp, validate_stereo_f32
+from dijay.mixer.transitions import compute_swap_sample, compute_transition_grid
 from dijay.models import (
     ExportManifest,
     MasteringProfile,
     MixPlan,
     ProjectState,
+    TrackBEntryMode,
     atomic_write_json,
     atomic_write_text,
     load_project,
@@ -312,7 +314,11 @@ def resolve_track_timings(
 
                 if tr is not None:
                     target_bpm = float(tr.target_bpm)
-                    trans_dur_out = (float(tr.transition_bars) * 4.0 * 60.0) / target_bpm
+                    overlap_out_n, _, _, downbeat_samples = compute_transition_grid(
+                        target_bpm, int(tr.transition_bars), sr=sr
+                    )
+                    trans_dur_out = overlap_out_n / float(sr)
+                    swap_sample = compute_swap_sample(overlap_out_n, downbeat_samples)
 
                     cue_out_sec = _bar_to_sec(tr.cue_out_bar, struct, native_bpm)
                     if cue_out_sec is not None:
@@ -360,8 +366,20 @@ def resolve_track_timings(
                     ci = _bar_to_sec(tr.cue_in_bar, next_struct, next_native_bpm)
                     cue_in_sample_b = int(round((ci if ci is not None else 0.0) * sr))
                     rate_b = target_bpm / max(1.0, next_native_bpm)
-                    trans_in_samples_b = int(round(trans_dur_out * rate_b * sr))
-                    next_solo_start_sample = cue_in_sample_b + trans_in_samples_b
+                    entry_mode = getattr(
+                        tr, "track_b_entry_mode", TrackBEntryMode.AT_TRANSITION_START
+                    )
+                    is_at_swap = entry_mode != TrackBEntryMode.AT_TRANSITION_START
+                    start_sample_b = (
+                        0
+                        if entry_mode == TrackBEntryMode.START_ZERO_AT_SWAP
+                        else cue_in_sample_b
+                    )
+                    active_b_out_n = (overlap_out_n - swap_sample) if is_at_swap else overlap_out_n
+                    trans_in_samples_b = max(
+                        16 if is_at_swap else 64, int(round(active_b_out_n * rate_b))
+                    )
+                    next_solo_start_sample = start_sample_b + trans_in_samples_b
                     if next_rec is not None and next_rec.audit and next_rec.audit.duration_sec > 0.0:
                         next_total_samples = int(round(next_rec.audit.duration_sec * sr))
                         next_solo_start_sample = min(next_total_samples, next_solo_start_sample)

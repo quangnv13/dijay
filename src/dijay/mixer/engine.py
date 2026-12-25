@@ -32,7 +32,12 @@ from dijay.mixer.stretch import (
     time_stretch_timemap,
     validate_bpm_stretch,
 )
-from dijay.mixer.transitions import TransitionRenderResult, render_transition
+from dijay.mixer.transitions import (
+    TransitionRenderResult,
+    compute_swap_sample,
+    compute_transition_grid,
+    render_transition,
+)
 from dijay.models import (
     BarEnergyInfo,
     MixPlan,
@@ -42,9 +47,11 @@ from dijay.models import (
     SamplerEventSpec,
     SegmentInfo,
     TrackAnalysis,
+    TrackBEntryMode,
     TrackRecord,
     TrackStatus,
     TransitionQCResult,
+    TransitionSpec,
     WordTimestamp,
     atomic_write_json,
     load_project,
@@ -483,6 +490,49 @@ def _pad_or_trim_1d_stem(arr: np.ndarray, target_n: int) -> np.ndarray:
     return np.ascontiguousarray(np.concatenate([arr, pad], axis=1), dtype=np.float32)
 
 
+def _compute_track_b_entry_window(
+    spec: TransitionSpec,
+    cue_in_sample: int,
+    rate_b: float,
+    total_b_samples: int,
+    sr: int,
+) -> dict[str, Any]:
+    """Shared Track B entry/swap slicing math for preview, full-mix, and exporter parity."""
+    overlap_out_n, beat_n, beat_samples, downbeat_samples = compute_transition_grid(
+        float(spec.target_bpm), int(spec.transition_bars), sr=sr
+    )
+    swap_sample = compute_swap_sample(overlap_out_n, downbeat_samples)
+    is_at_swap = spec.track_b_entry_mode != TrackBEntryMode.AT_TRANSITION_START
+    start_sample_b = (
+        0
+        if spec.track_b_entry_mode == TrackBEntryMode.START_ZERO_AT_SWAP
+        else int(cue_in_sample)
+    )
+    active_b_out_n = (overlap_out_n - swap_sample) if is_at_swap else overlap_out_n
+    trans_in_b = max(16 if is_at_swap else 64, int(round(active_b_out_n * rate_b)))
+    b_avail = max(0, int(total_b_samples) - start_sample_b)
+    active_out_len_b = (
+        active_b_out_n
+        if b_avail >= trans_in_b
+        else (int(round(b_avail / rate_b)) if b_avail > 0 else 0)
+    )
+    solo_start_sample = min(int(total_b_samples), start_sample_b + trans_in_b)
+    return {
+        "overlap_out_n": overlap_out_n,
+        "beat_n": beat_n,
+        "beat_samples": beat_samples,
+        "downbeat_samples": downbeat_samples,
+        "swap_sample": swap_sample,
+        "is_at_swap": is_at_swap,
+        "start_sample_b": start_sample_b,
+        "active_b_out_n": active_b_out_n,
+        "trans_in_b": trans_in_b,
+        "b_avail": b_avail,
+        "active_out_len_b": active_out_len_b,
+        "solo_start_sample": solo_start_sample,
+    }
+
+
 def build_preview_context_with_buses(
     paths: ProjectPaths,
     state: ProjectState,
@@ -555,9 +605,15 @@ def build_preview_context_with_buses(
 
     # Target overlap duration in output samples and input samples for A and B
     beat_sec_out = 60.0 / target_bpm
-    overlap_out_n = max(64, int(round(spec.transition_bars * 4 * beat_sec_out * sr)))
+    b_win = _compute_track_b_entry_window(spec, cue_in_sample, rate_b, total_b_samples, sr)
+    overlap_out_n = int(b_win["overlap_out_n"])
+    swap_rel = int(b_win["swap_sample"])
+    is_at_swap = bool(b_win["is_at_swap"])
+    start_sample_b = int(b_win["start_sample_b"])
+    active_b_out_n = int(b_win["active_b_out_n"])
+    trans_in_b = int(b_win["trans_in_b"])
+    b_avail = int(b_win["b_avail"])
     trans_in_a = max(64, int(round(overlap_out_n * rate_a)))
-    trans_in_b = max(64, int(round(overlap_out_n * rate_b)))
 
     # Pre-context on A and Post-context on B
     pre_in_a = min(cue_out_sample, max(0, int(round(cfg.preview_pre_sec * rate_a * sr))))
@@ -577,22 +633,29 @@ def build_preview_context_with_buses(
     pre_a_stems = {k: v[:, :pre_out_n].copy() for k, v in stretched_a.items()}
     trans_a_stems = {k: v[:, pre_out_n:].copy() for k, v in stretched_a.items()}
 
-    # Track B: overlap + post-context
+    # Track B: active overlap + post-context
     post_in_b_target = max(0, int(round(cfg.preview_post_sec * rate_b * sr)))
-    b_avail = max(0, total_b_samples - cue_in_sample)
     b_read_len = min(b_avail, trans_in_b + post_in_b_target)
     raw_b = load_track_stems(
-        paths, state, spec.track_b_id, start_sample=cue_in_sample, num_samples=b_read_len, sr=sr
+        paths, state, spec.track_b_id, start_sample=start_sample_b, num_samples=b_read_len, sr=sr
     )
     expected_b_out_n = int(round(b_read_len / rate_b)) if b_read_len > 0 else 0
     stretched_b = time_stretch_stems(
         raw_b, sr=sr, rate=rate_b, fine=True, target_frames=expected_b_out_n
     )
 
-    trans_b_take = min(overlap_out_n, expected_b_out_n)
-    trans_b_stems = {k: v[:, :trans_b_take].copy() for k, v in stretched_b.items()}
-    post_b_stems = {k: v[:, trans_b_take:].copy() for k, v in stretched_b.items()}
-    post_out_n = expected_b_out_n - trans_b_take
+    active_b_take = min(active_b_out_n, expected_b_out_n)
+    active_b_stems = {k: v[:, :active_b_take].copy() for k, v in stretched_b.items()}
+    post_b_stems = {k: v[:, active_b_take:].copy() for k, v in stretched_b.items()}
+    post_out_n = expected_b_out_n - active_b_take
+    if is_at_swap:
+        pad_zero = np.zeros((2, swap_rel), dtype=np.float32)
+        trans_b_stems = {
+            k: np.ascontiguousarray(np.concatenate([pad_zero, v], axis=1), dtype=np.float32)
+            for k, v in active_b_stems.items()
+        }
+    else:
+        trans_b_stems = active_b_stems
 
     trans_res: TransitionRenderResult = render_transition(
         trans_a_stems,
@@ -676,9 +739,15 @@ def build_preview_context_with_buses(
                         preview_sampler.append((int(round((s_in - a_slice_start) / rate_a)), ev))
                 elif ev.track_id == spec.track_b_id:
                     s_in = _resolve_track_event_input_sample(ana_b, eff_bpm_b, ev, sr)
-                    if cue_in_sample <= s_in < cue_in_sample + b_read_len:
+                    if start_sample_b <= s_in < start_sample_b + b_read_len:
+                        pre_swap_pad = swap_rel if is_at_swap else 0
                         preview_sampler.append(
-                            (pre_out_n + int(round((s_in - cue_in_sample) / rate_b)), ev)
+                            (
+                                pre_out_n
+                                + pre_swap_pad
+                                + int(round((s_in - start_sample_b) / rate_b)),
+                                ev,
+                            )
                         )
         if preview_sampler:
             preview_audio, s_warns = mix_sampler_events_into_buffer(
@@ -707,8 +776,20 @@ def build_preview_context_with_buses(
         "vocals_a": np.ascontiguousarray(full_vox_a, dtype=np.float32),
         "vocals_b": np.ascontiguousarray(full_vox_b, dtype=np.float32),
         "swap_sample": swap_sample,
+        "swap_sec": swap_sample / float(sr),
         "transition_start_sec": t_start_sample / float(sr),
         "transition_end_sec": t_end_sample / float(sr),
+        "xf_start_sec": (
+            (pre_out_n + trans_res.xf_start_sample) / float(sr)
+            if trans_res.xf_start_sample is not None
+            else None
+        ),
+        "xf_end_sec": (
+            (pre_out_n + trans_res.xf_end_sample) / float(sr)
+            if trans_res.xf_end_sample is not None
+            else None
+        ),
+        "resolved_crossfader_curve": trans_res.resolved_crossfader_curve,
         "downbeat_times_sec": [(pre_out_n + s) / float(sr) for s in trans_res.downbeat_samples],
         "beat_times_sec": [(pre_out_n + s) / float(sr) for s in trans_res.beat_samples],
         "warnings": trans_res.warnings,
@@ -793,6 +874,16 @@ def render_transition_preview(
         transition_end_sec=round(float(ctx["transition_end_sec"]), 4),
         downbeat_times_sec=[round(t, 6) for t in ctx["downbeat_times_sec"]],
         wav_path=rel_wav,
+        swap_sec=round(float(ctx["swap_sec"]), 4) if ctx.get("swap_sec") is not None else None,
+        xf_start_sec=(
+            round(float(ctx["xf_start_sec"]), 4)
+            if ctx.get("xf_start_sec") is not None
+            else None
+        ),
+        xf_end_sec=(
+            round(float(ctx["xf_end_sec"]), 4) if ctx.get("xf_end_sec") is not None else None
+        ),
+        track_b_entry_mode=spec.track_b_entry_mode,
     )
     atomic_write_json(meta_path, meta)
 
@@ -1400,9 +1491,10 @@ def render_full_mix(
             native_mid_bpm = eff_bpm_b[idx_tr - 1]
             cue_in_mid = cue_in_b[idx_tr - 1]
             prev_rate = float(prev_tr.target_bpm) / native_mid_bpm
-            trans_dur_out = (prev_tr.transition_bars * 4 * 60.0) / float(prev_tr.target_bpm)
-            trans_in_mid = int(round(trans_dur_out * prev_rate * sr))
-            solo_start_mid = min(total_samples[tid_mid], cue_in_mid + trans_in_mid)
+            prev_win = _compute_track_b_entry_window(
+                prev_tr, cue_in_mid, prev_rate, total_samples[tid_mid], sr
+            )
+            solo_start_mid = int(prev_win["solo_start_sample"])
             cue_out_mid = cue_out_a[idx_tr]
             if cue_out_mid < solo_start_mid:
                 raise ValueError(
@@ -1412,6 +1504,7 @@ def render_full_mix(
                 )
 
     timeline: list[dict[str, Any]] = []
+    transitions_timeline: list[dict[str, Any]] = []
 
     # Pre-render MixPlan.sampler_events & compute bounded rolling lookback buffer size
     prepared_plan_samplers: list[tuple[int, SamplerEventSpec, float, np.ndarray, int]] = []
@@ -1523,9 +1616,10 @@ def render_full_mix(
                     cue_in_sample = cue_in_b[i - 1]
                     native_bpm_in = eff_bpm_b[i - 1]
                     prev_rate = float(prev_tr.target_bpm) / native_bpm_in
-                    trans_dur_out = (prev_tr.transition_bars * 4 * 60.0) / float(prev_tr.target_bpm)
-                    trans_in_samples = int(round(trans_dur_out * prev_rate * sr))
-                    solo_start_sample = min(total_samples[tid], cue_in_sample + trans_in_samples)
+                    prev_win = _compute_track_b_entry_window(
+                        prev_tr, cue_in_sample, prev_rate, total_samples[tid], sr
+                    )
+                    solo_start_sample = int(prev_win["solo_start_sample"])
                     bpm_in = float(prev_tr.target_bpm)
                     # entry_sec & solo_start_sec were recorded when rendering prev_tr
                     entry_sec = timeline[-1]["_next_entry_sec"]
@@ -1556,26 +1650,26 @@ def render_full_mix(
                     rate_a = target_bpm / native_bpm_out
                     rate_b = target_bpm / bpm_b
 
-                    overlap_out_n = max(64, int(round(tr.transition_bars * 4 * 60.0 / target_bpm * sr)))
-                    trans_in_a = max(64, int(round(overlap_out_n * rate_a)))
-                    trans_in_b = max(64, int(round(overlap_out_n * rate_b)))
+                    b_win = _compute_track_b_entry_window(
+                        tr, cue_in_b[i], rate_b, total_samples[tid_b], sr
+                    )
+                    overlap_out_n = int(b_win["overlap_out_n"])
+                    swap_rel = int(b_win["swap_sample"])
+                    is_at_swap = bool(b_win["is_at_swap"])
+                    start_sample_b = int(b_win["start_sample_b"])
+                    trans_in_b = int(b_win["trans_in_b"])
+                    b_avail = int(b_win["b_avail"])
+                    out_len_b = int(b_win["active_out_len_b"])
 
+                    trans_in_a = max(64, int(round(overlap_out_n * rate_a)))
                     cue_out_sample = solo_end_sample
-                    cue_in_sample_b = cue_in_b[i]
 
                     a_avail = max(0, total_samples[tid] - cue_out_sample)
-                    b_avail = max(0, total_samples[tid_b] - cue_in_sample_b)
-
                     sa_in_n = min(a_avail, trans_in_a)
                     out_len_a = (
                         overlap_out_n
                         if a_avail >= trans_in_a
                         else (int(round(a_avail / rate_a)) if a_avail > 0 else 0)
-                    )
-                    out_len_b = (
-                        overlap_out_n
-                        if b_avail >= trans_in_b
-                        else (int(round(b_avail / rate_b)) if b_avail > 0 else 0)
                     )
                 else:
                     sa_in_n = 0
@@ -1612,6 +1706,11 @@ def render_full_mix(
                     "solo_start_sec": round(solo_start_sec, 4),
                     "end_sec": round(writer.current_sec, 4),
                 }
+                if i > 0:
+                    track_entry["swap_sec"] = timeline[-1]["_next_swap_sec"]
+                    track_entry["xf_start_sec"] = timeline[-1]["_next_xf_start_sec"]
+                    track_entry["xf_end_sec"] = timeline[-1]["_next_xf_end_sec"]
+                    track_entry["track_b_entry_mode"] = timeline[-1]["_next_entry_mode"]
 
                 if i < n_tracks - 1:
                     exit_eq_power = False
@@ -1702,7 +1801,7 @@ def render_full_mix(
                         paths,
                         proj_state,
                         tid_b,
-                        start_sample=cue_in_sample_b,
+                        start_sample=start_sample_b,
                         num_samples=min(b_avail, trans_in_b + extra_in_b),
                         sr=sr,
                     )
@@ -1717,7 +1816,7 @@ def render_full_mix(
                         settings=cfg,
                     )
                     if keep_tail_n > 0:
-                        sb_st = {k: v[:, :out_len_b].copy() for k, v in sb_st_ext.items()}
+                        sb_active = {k: v[:, :out_len_b].copy() for k, v in sb_st_ext.items()}
                         next_entry_tail: np.ndarray | None = _mix_stems_dict(
                             {
                                 k: v[:, out_len_b : out_len_b + keep_tail_n].copy()
@@ -1725,8 +1824,19 @@ def render_full_mix(
                             }
                         )
                     else:
-                        sb_st = {k: v[:, :out_len_b].copy() for k, v in sb_st_ext.items()}
+                        sb_active = {k: v[:, :out_len_b].copy() for k, v in sb_st_ext.items()}
                         next_entry_tail = None
+
+                    if is_at_swap:
+                        pad_zero_b = np.zeros((2, swap_rel), dtype=np.float32)
+                        sb_st = {
+                            k: np.ascontiguousarray(
+                                np.concatenate([pad_zero_b, v], axis=1), dtype=np.float32
+                            )
+                            for k, v in sb_active.items()
+                        }
+                    else:
+                        sb_st = sb_active
 
                     next_entry_sec = writer.current_sec
                     trans_res = render_transition(
@@ -1773,9 +1883,9 @@ def render_full_mix(
                         )
                         _map_track_segment(
                             tid_b,
-                            cue_in_sample_b,
-                            cue_in_sample_b + min(b_avail, trans_in_b),
-                            trans_start_out,
+                            start_sample_b,
+                            start_sample_b + min(b_avail, trans_in_b),
+                            swap_out if is_at_swap else trans_start_out,
                             trans_end_out,
                             include_end=False,
                         )
@@ -1797,13 +1907,43 @@ def render_full_mix(
 
                     writer.write_segment(trans_mixed)
                     next_solo_sec = writer.current_sec
-                    # Track A remains audible up to the midpoint swap (or end of transition)
-                    track_entry["end_sec"] = round(
-                        next_entry_sec + (trans_res.swap_sample / float(sr)), 4
+                    swap_sec_val = round(next_entry_sec + (trans_res.swap_sample / float(sr)), 4)
+                    xf_start_sec_val = (
+                        round(next_entry_sec + (trans_res.xf_start_sample / float(sr)), 4)
+                        if trans_res.xf_start_sample is not None
+                        else None
                     )
+                    xf_end_sec_val = (
+                        round(next_entry_sec + (trans_res.xf_end_sample / float(sr)), 4)
+                        if trans_res.xf_end_sample is not None
+                        else None
+                    )
+                    transitions_timeline.append(
+                        {
+                            "index": tr.index,
+                            "track_a_id": tid,
+                            "track_b_id": tid_b,
+                            "start_sec": round(next_entry_sec, 4),
+                            "swap_sec": swap_sec_val,
+                            "end_sec": round(next_solo_sec, 4),
+                            "xf_start_sec": xf_start_sec_val,
+                            "xf_end_sec": xf_end_sec_val,
+                            "track_b_entry_mode": tr.track_b_entry_mode.value,
+                            "crossfader_curve": tr.crossfader_curve.value,
+                            "crossfader_speed": tr.crossfader_speed.value,
+                            "crossfader_beats": tr.crossfader_beats,
+                            "resolved_crossfader_curve": trans_res.resolved_crossfader_curve,
+                        }
+                    )
+                    # Track A remains audible up to the midpoint swap (or end of transition)
+                    track_entry["end_sec"] = swap_sec_val
                     track_entry["_next_entry_sec"] = next_entry_sec
                     track_entry["_next_solo_sec"] = next_solo_sec
                     track_entry["_next_entry_tail"] = next_entry_tail
+                    track_entry["_next_swap_sec"] = swap_sec_val
+                    track_entry["_next_xf_start_sec"] = xf_start_sec_val
+                    track_entry["_next_xf_end_sec"] = xf_end_sec_val
+                    track_entry["_next_entry_mode"] = tr.track_b_entry_mode.value
                 else:
                     track_entry["end_sec"] = round(writer.current_sec, 4)
 
@@ -1829,6 +1969,7 @@ def render_full_mix(
         "duration_sec": duration_sec,
         "wav_path": str(out_wav),
         "tracks": clean_timeline,
+        "transitions": transitions_timeline,
     }
     atomic_write_json(timeline_path, timeline_payload)
 

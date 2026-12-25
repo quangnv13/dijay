@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import webbrowser
@@ -16,14 +17,22 @@ from fastapi.responses import FileResponse, HTMLResponse
 
 from dijay import __version__
 from dijay.api.deps import get_api_settings
+from dijay.api.events import (
+    compute_project_snapshot,
+    diff_project_snapshots,
+    read_agent_activity,
+)
 from dijay.api.jobs import JobManager
+from dijay.models import utc_now
 from dijay.api.routes import (
+    StageHub,
     export_router,
     gpu_jobs_router,
     plan_router,
     previews_router,
     projects_router,
     samples_router,
+    stage_router,
     tracks_router,
 )
 
@@ -108,6 +117,7 @@ def create_app(
     )
     app.state.projects_dir = Path(projects_dir) if projects_dir is not None else None
     app.state.job_manager = JobManager(max_workers=2)
+    app.state.stage_hub = StageHub()
 
     app.add_middleware(
         CORSMiddleware,
@@ -175,6 +185,101 @@ def create_app(
             if queue is not None:
                 job_manager.unsubscribe(job_id, queue)
 
+    @app.websocket("/ws/projects/{project_name}/events")
+    async def ws_project_events(websocket: WebSocket, project_name: str) -> None:
+        cfg = get_api_settings(websocket)
+        clean_name = project_name.strip()
+        if (
+            not clean_name
+            or "/" in clean_name
+            or "\\" in clean_name
+            or "\x00" in clean_name
+            or ".." in clean_name
+        ):
+            await websocket.close(code=1008, reason="Invalid project name")
+            return
+
+        paths = cfg.get_project_paths(clean_name)
+        await websocket.accept()
+        try:
+            prev_snap = await asyncio.to_thread(compute_project_snapshot, paths.root)
+            initial_activity = await asyncio.to_thread(read_agent_activity, paths.root)
+            await websocket.send_json(
+                {
+                    "type": "connected",
+                    "project": clean_name,
+                    "activity": initial_activity,
+                    "timestamp": utc_now().isoformat(),
+                }
+            )
+            while True:
+                await asyncio.sleep(0.4)
+                curr_snap = await asyncio.to_thread(compute_project_snapshot, paths.root)
+                scopes, activity_changed = diff_project_snapshots(prev_snap, curr_snap)
+                if activity_changed:
+                    activity = await asyncio.to_thread(read_agent_activity, paths.root)
+                    await websocket.send_json(
+                        {
+                            "type": "agent_activity",
+                            "project": clean_name,
+                            "activity": activity,
+                            "timestamp": utc_now().isoformat(),
+                        }
+                    )
+                if scopes:
+                    await websocket.send_json(
+                        {
+                            "type": "project_changed",
+                            "project": clean_name,
+                            "scopes": scopes,
+                            "timestamp": utc_now().isoformat(),
+                        }
+                    )
+                prev_snap = curr_snap
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            try:
+                await websocket.close(code=1011)
+            except Exception:
+                pass
+
+    async def _run_stage_ws(websocket: WebSocket, project_name: str | None) -> None:
+        hub: StageHub = websocket.app.state.stage_hub
+        role = (websocket.query_params.get("role") or "stage").strip().lower()
+        client = await hub.connect(websocket, project_name=project_name, role=role)
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    parsed = json.loads(raw_text)
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    await hub.broadcast(client, raw_text, parsed)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            hub.disconnect(websocket)
+
+    @app.websocket("/ws/stage")
+    async def ws_stage_global(websocket: WebSocket) -> None:
+        await _run_stage_ws(websocket, project_name=None)
+
+    @app.websocket("/ws/projects/{project_name}/stage")
+    async def ws_stage_project(websocket: WebSocket, project_name: str) -> None:
+        clean_name = project_name.strip()
+        if (
+            not clean_name
+            or "/" in clean_name
+            or "\\" in clean_name
+            or "\x00" in clean_name
+            or ".." in clean_name
+        ):
+            await websocket.close(code=1008, reason="Invalid project name")
+            return
+        await _run_stage_ws(websocket, project_name=clean_name)
+
     # API routers
     app.include_router(projects_router)
     app.include_router(tracks_router)
@@ -182,6 +287,7 @@ def create_app(
     app.include_router(plan_router)
     app.include_router(previews_router)
     app.include_router(samples_router)
+    app.include_router(stage_router)
     app.include_router(export_router)
 
     @app.get("/assets/{asset_path:path}", include_in_schema=False)

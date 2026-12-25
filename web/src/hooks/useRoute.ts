@@ -3,7 +3,8 @@ import { useCallback, useEffect, useState } from 'react';
 export type AppRoute =
   | { page: 'projects' }
   | { page: 'studio'; slug: string }
-  | { page: 'live'; slug: string };
+  | { page: 'live'; slug: string }
+  | { page: 'stage'; slug: string | null };
 
 export function parseRoute(pathname: string): AppRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
@@ -14,6 +15,9 @@ export function parseRoute(pathname: string): AppRoute {
   if (parts.length === 0) {
     return { page: 'projects' };
   }
+  if (parts.length === 1 && parts[0].toLowerCase() === 'stage') {
+    return { page: 'stage', slug: null };
+  }
   let slug = parts[0];
   try {
     slug = decodeURIComponent(parts[0]);
@@ -23,11 +27,17 @@ export function parseRoute(pathname: string): AppRoute {
   if (parts.length >= 2 && parts[1].toLowerCase() === 'play') {
     return { page: 'live', slug };
   }
+  if (parts.length >= 2 && parts[1].toLowerCase() === 'stage') {
+    return { page: 'stage', slug };
+  }
   return { page: 'studio', slug };
 }
 
 export function routeToPath(route: AppRoute): string {
   if (route.page === 'projects') return '/';
+  if (route.page === 'stage') {
+    return route.slug ? `/${encodeURIComponent(route.slug)}/stage` : '/stage';
+  }
   const encoded = encodeURIComponent(route.slug);
   if (route.page === 'live') return `/${encoded}/play`;
   return `/${encoded}`;

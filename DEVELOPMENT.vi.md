@@ -105,12 +105,15 @@ Nhiều luồng Opus/AAC sau khi giải mã có True Peak vọt lên **+2.6 đ�
   • Vocal Activity Map + faster-whisper Word Timestamps trên stem Vocals
   • Tạo "Track Musical Dossier" (JSON chuẩn theo từng Bar + danh sách điểm Cue đẹp + lời/chữ nổi bật)
   • MCP Server (dijay-mcp): AI Agent đọc hồ sơ toàn bộ bài -> sắp xếp set quẩy (Peak-Time Nonstop:
-    Vietmix 128-132 -> Vinahouse 134-140, cảnh báo nếu có bài lạc dải nhịp > ±6%), chọn tổ hợp hiệu ứng
-    phù hợp từng cặp bài -> xuất & validate mix_plan.json
+    Vietmix 128-132 -> Vinahouse 134-140, cảnh báo nếu có bài lạc dải nhịp > ±6%), chọn tổ hợp hiệu ứng,
+    track_b_entry_mode & đường cong/tốc độ crossfader theo cặp -> validate gối bài & xuất mix_plan.json
                 │
                 ▼  STAGE 4: PRO DJ MIXING ENGINE, 17 FX + SAMPLER & AUTO-QC (Local CPU, float32)
   • Time-stretch: pyrubberband (R3 Finer engine, giữ nguyên độ đanh của kick)
   • Base Transitions: bass_swap | drop_cut | virtual_extended_mix | vocal_bridge_mashup | drop_to_breakdown
+  • Chế độ vào bài B: transition_start (cũ) | cue_in_at_swap | start_zero_at_swap
+  • Đường cong & Tốc độ Crossfader: auto | smooth_cosine | equal_power | linear | fast_slam | sharp_cut
+    × auto | slow | medium | fast | slam | instant (+ tùy chọn crossfader_beats trong (0, 64])
   • Signature DJ FX Overlays (17 FX khóa chặt beatgrid, tối đa 2 FX/mối nối):
     - Core (9): filter_sweep | vocal_echo_out | spiral_out | loop_roll | trans_gate
                 riser_build | reverb_wash | vinyl_brake | backspin
@@ -120,7 +123,7 @@ Nhiều luồng Opus/AAC sau khi giải mã có True Peak vọt lên **+2.6 đ�
   • Beat-Synced One-Shot Sampler (R3, DSP + custom .wav tại projects/<project>/samples/):
     - airhorn | reggae_horn | siren | dub_siren | police_siren | laser_zap
       reverse_cymbal_crash | vocal_drop | hype_mc | custom_wav
-  • Automated Transition QC: tự đo bass_clash_db, vocal_clash, beat_offset_ms, energy_dip, true_peak
+  • Automated Transition QC (thích ứng theo chế độ): tự đo bass_clash_db, vocal_clash, beat_offset_ms, energy_dip (trước swap + toàn vùng + chống im lặng sau swap), true_peak
     + vẽ biểu đồ transition_plot.png để AI Agent tự sửa lỗi kỹ thuật trước khi đưa user nghe!
                 │
                 ▼  STAGE 5: FAST AUDITION LOOP (Dành cho người "chỉ biết nghe")
@@ -197,9 +200,11 @@ Nhiều luồng Opus/AAC sau khi giải mã có True Peak vọt lên **+2.6 đ�
     - Thông số tổng quan: `bpm`, `camelot`, `energy_avg`, `energy_peak`, `source_tier`, `warnings`.
     - Bản đồ cấu trúc từng đoạn kèm `vocal_density` và `kick_bass_energy`.
     - Danh sách **Clean Exit Candidates** (điểm ra đẹp của bài A) & **Clean Entry Candidates** (điểm vào đẹp của bài B) đã snap sẵn vào Downbeat + khoảng lặng câu hát, kèm 2–3 từ hát cuối ngay trước điểm đó.
-- **Thuật toán Sắp Xếp Cơ Sở (`planner/sequencer.py` — Mặc định `peak_party`):**
+- **Thuật toán Sắp Xếp Cơ Sở & Gợi Ý Theo Cặp (`planner/sequencer.py`, `planner/cue_selector.py` — Mặc định `peak_party`):**
   - Tối ưu riêng cho **Set Quẩy Liên Tục (Vietmix 128–132 → Vinahouse 134–140 BPM)**: giữ mạch năng lượng tăng dần và duy trì cao trào xuyên suốt, **không trộn Deephouse chậm chen ngang làm tụt mood** (nếu trong danh sách có bài lạc nhịp quá xa `> ±6%` BPM so với cụm chính, hệ thống tự động **gắn cờ cảnh báo** để user quyết định bỏ ra set khác hoặc đưa về đầu/cuối làm intro/outro riêng).
   - Trong dải BPM quẩy: chạy thuật toán đồ thị tối ưu **Camelot Wheel** (`dist=0` > `±1` > `A↔B` > `+2 energy boost`) + chênh lệch BPM tối thiểu (ưu tiên `< 3%` cho track lossy) + Energy Arc tăng nhiệt dần (Vietmix mở máy → Vinahouse đẩy đỉnh).
+  - **Validate Gối Bài Giữa Theo Chế Độ (`sequencer.py`):** Dùng `compute_post_swap_bars(tb) = 1 if tb <= 1 else tb - (tb // 2)` và `compute_next_min_cue_out_bar(prev_tr)` (`cue_in_bar + transition_bars` cho `transition_start`, `cue_in_bar + post_swap_bars` cho `cue_in_at_swap`, `1 + post_swap_bars` tinh chỉnh theo `structures[tid]["downbeats"]` và `post_swap_in_sec` cho `start_zero_at_swap`).
+  - **Gợi Ý Crossfader & `at_swap` Theo Cặp (`cue_selector.py`):** `_recommend_crossfader` chọn đường cong/tốc độ/`crossfader_beats` theo `base_transition`, khoảng cách Camelot và `vocal_clash_risk`; `check_pair_compatibility` gợi ý `start_zero_at_swap`/`cue_in_at_swap` khi bar 1 mở nhẹ/có vocal; `build_transition_suggestions` thêm thẻ `swap_cue_in_entry` và `cold_start_0s`, trong khi `select_transition_spec` vẫn giữ mặc định `(transition_start, auto, auto, None)` để tương thích ngược.
 - **MCP Server (`src/dijay/mcp/server.py` — `dijay-mcp` dùng `FastMCP` over `stdio`):**
   - Biến AI Agent thành **DJ Director thực thụ** có khả năng tự đọc nhạc, tự xếp setlist, tự phối hiệu ứng và tự kiểm định trước khi đưa bạn nghe:
 
@@ -207,12 +212,12 @@ Nhiều luồng Opus/AAC sau khi giải mã có True Peak vọt lên **+2.6 đ�
   | :--- | :--- |
   | `dijay_list_tracks(project)` | Liệt kê toàn bộ track: tên, BPM, Camelot, độ dài, năng lượng, chất lượng nguồn & cảnh báo clipping/lạc BPM. |
   | `dijay_get_track_dossier(project, track_id)` | Đọc hồ sơ chi tiết theo từng Bar: cấu trúc intro/drop/outro, vocal map, lời hát theo bar, danh sách điểm Cue-In / Cue-Out đẹp. |
-  | `dijay_check_pair(project, track_a, track_b)` | Kiểm tra độ hợp tông Camelot, `%` kéo BPM, rủi ro đè vocal, và gợi ý tổ hợp Base Transition + FX Overlays đẹp nhất cho cặp bài đó. |
+  | `dijay_check_pair(project, track_a, track_b)` | Kiểm tra độ hợp tông Camelot, `%` kéo BPM, rủi ro đè vocal, gợi ý tổ hợp Base/FX cùng `recommended_track_b_entry_mode`, `recommended_crossfader_curve`, `recommended_crossfader_speed`, `recommended_crossfader_beats`. |
   | `dijay_suggest_order(project, mode="peak_party")` | Chạy bộ giải toán học tạo bản nháp thứ tự bài (BPM + Camelot + Energy) để AI Agent xem và tinh chỉnh thêm theo cảm xúc/lời bài hát. |
-  | `dijay_list_fx_catalog()` | Liệt kê danh mục đầy đủ 5 Base Transitions, 17 FX Overlays (tên tham số, defaults, dải hợp lệ) và các Sampler Presets. |
+  | `dijay_list_fx_catalog()` | Liệt kê danh mục đầy đủ 5 Base Transitions, 17 FX Overlays (tên tham số, defaults, dải hợp lệ), Sampler Presets, `track_b_entry_modes`, `crossfader_curves`, `crossfader_speeds` và `crossfader_beats`. |
   | `dijay_list_samples(project)` | Liệt kê các file `.wav` sampler có trong `projects/<project>/samples/`. |
-  | `dijay_set_mix_plan(project, plan)` | Lưu `mix_plan.json` sau khi tự động validate toàn bộ luật an toàn (BPM ≤ ±6%, snap downbeat, cấm trùng 2 bass, đa dạng hiệu ứng, validate `wav_path` sampler trong project). |
-  | `dijay_update_transition(project, index, ...)` | Sửa **đúng 1 mối nối** (đổi preset, thêm/bớt FX overlays kèm `params`, dịch cue ±4/±8 nhịp, cập nhật `sampler_events`) theo góp ý tự nhiên của user. |
+  | `dijay_set_mix_plan(project, plan)` | Lưu `mix_plan.json` sau khi tự động validate toàn bộ luật an toàn (BPM ≤ ±6%, snap downbeat, giới hạn `crossfader_beats` `(0, 64]`, luật gối bài giữa theo chế độ, cấm trùng 2 bass, đa dạng hiệu ứng, validate `wav_path` sampler). |
+  | `dijay_update_transition(project, index, ...)` | Sửa **đúng 1 mối nối** (đổi preset, `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats`, `clear_crossfader_beats`, thêm/bớt FX overlays kèm `params`, dịch cue ±4/±8 nhịp, cập nhật `sampler_events`) theo góp ý tự nhiên của user. |
   | `dijay_set_sampler_events(project, sampler_events, transition_index=None)` | Cập nhật các one-shot sampler events khóa beatgrid cho một mối nối (`transition_index`) hoặc toàn set (`MixPlan.sampler_events`). |
   | `dijay_render_preview(project, index)` | Render nhanh clip mối nối ~30s (`noi_XX_YY.wav`) trong ~2–5 giây. |
   | `dijay_qc_transition(project, index)` | **Tự kiểm định chất lượng mối nối (Auto-QC):** đo `beat_offset_ms`, `bass_clash_db`, `vocal_clash_score`, `energy_dip_db`, `true_peak_dbtp` + sinh ảnh `transition_plot.png` (biểu đồ chồng Bass/Vocal/Energy của bài A & B) để Agent tự soi lỗi và sửa trước khi gửi user nghe! |
@@ -259,8 +264,12 @@ Nhiều luồng Opus/AAC sau khi giải mã có True Peak vọt lên **+2.6 đ�
     - **Tổng hợp DSP & Nạp `.wav` tùy chỉnh (`projects/<project>/samples/`):** `custom_wav` bắt buộc có `wav_path`; mọi preset khác (đặc biệt `vocal_drop`, `hype_mc`) tự động ưu tiên nạp `.wav` nếu `wav_path` được chỉ định, hoặc fallback sang DSP synthesis nếu `wav_path=None`. Hỗ trợ `pitch_semitones` (`-12..12` qua `pedalboard.PitchShift`), `gain_db` (`-36..6`, mặc định `-6.0`), `duration_beats`, chuẩn hóa về `44100 Hz` stereo `float32` (headroom `-3 dBFS` trước khi nhân `gain_db`), chống path-traversal (`..`, `\`, `\x00`, ngoài `samples/` / `project_root`, giới hạn `<= 50 MB`).
     - **Pre-roll Alignment & Rolling Pre-Flush:** `reverse_cymbal_crash` trả về `trigger_offset_samples` để phần swell đi trước beat đích và tiếng crash rơi **đúng vào target beat**; `_StreamingWavWriter` giữ rolling lookback buffer (tối đa `<= 32 beats` + safety margin) để chèn sampler có `beat_offset < 0` hoặc `trigger_offset_samples > 0` xuyên ranh giới chunk mà vẫn đảm bảo streaming RAM thấp.
 - **Tự động tránh nhàm chán:** Không lặp lại cùng 1 tổ hợp hiệu ứng quá 2 lần liên tiếp; luân phiên mượt mà giữa chuyển êm (`bass_swap + vocal_echo_out` / `long_dub_echo`) và chuyển bùng nổ (`loop_roll + riser_build + drop_cut`, `pitch_riser + impact_downlifter`, hoặc `echo_freeze` / `scratch_tone_play`).
+  - **Chế độ vào bài B & Đường cong / Tốc độ Crossfader (`fx.py`, `transitions.py`, `engine.py`, `exporter.py`):**
+    - *Lưới Swap Dùng Chung:* `compute_transition_grid()` và `compute_swap_sample()` trong `transitions.py` được `engine.py` import dùng chung để `build_preview_context_with_buses` và `render_full_mix` tính cùng một `swap_sample` trước khi cắt bài B (`_compute_track_b_entry_window`). `exporter.py` `resolve_track_timings` Priority 3 phản chiếu đúng công thức `start_sample_b` và `solo_start_sample`, và `mix_timeline.json` ghi thêm danh sách `"transitions"` (`start_sec`, `swap_sec`, `end_sec`, `xf_start_sec`, `xf_end_sec`, `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats`, `resolved_crossfader_curve`) cùng metadata trên các track vào.
+    - *Chế độ `at_swap` (`cue_in_at_swap` / `start_zero_at_swap`):* `[0, swap_sample)` giữ toàn bộ stem bài B bằng `0.0`; `[swap_sample, overlap_n)` phát đủ cả 4 stems ở mức `1.0` sau cạnh chống click raised-cosine `<= 2.0 ms` (`<= 88` mẫu ở `44.1 kHz`), bắt đầu từ `cue_in_sample` (`cue_in_at_swap`) hoặc `0.00s` (`start_zero_at_swap`, trong khi hiệu chuẩn BPM vẫn neo quanh `cue_in_bar`).
+    - *Đường cong & Tốc độ Crossfader (R3):* `crossfader_curves()` (`fx.py`) triển khai `smooth_cosine`, `equal_power`, `linear`, `fast_slam` (`w = t^3` equal-power), và `sharp_cut` (viền equal-power chống click). `resolve_crossfader_window()` (`transitions.py`) phân giải `slow` (toàn vùng), `medium` (~8 beats ở tâm), `fast` (~2 beats ở tâm), `slam` (~0.5 beat kết thúc tại `swap_sample`), `instant` (~15 ms kết thúc tại `swap_sample`), và `crossfader_beats`. Trên `bass_swap`, `env_a_bass` bị chặn theo `env_a_xf` để sub-bass tắt sạch trước `swap_sample`, còn `filter_sweep` và `reverb_wash` tự dời sang vùng trước swap (`[swap_sample - 4 * beat_n, swap_sample)`) khi `xf_end <= swap_sample`. Khi đặt `(transition_start, auto, auto, None)`, `render_transition` chạy đúng nhánh DSP cũ khớp từng bit.
 - **Automated Transition QC (`src/dijay/mixer/qc.py`):**
-  - Sau khi render preview mỗi mối nối, tự động phân tích 5 chỉ số kỹ thuật: `beat_offset_ms` (< 5 ms), `bass_clash_db` (≤ -12 dB), `vocal_clash_score` (≤ 0.30), `energy_dip_db` (≤ 6.0 dB, hoặc ≤ 12.0 dB đối với `drop_to_breakdown`, `vinyl_brake`, `backspin`, `echo_freeze`), và `true_peak_dbtp` (≤ 0.0 dBTP), đồng thời xuất biểu đồ trực quan `transition_plot.png`.
+  - Sau khi render preview mỗi mối nối, tự động phân tích 5 chỉ số kỹ thuật: `beat_offset_ms` (< 5 ms), `bass_clash_db` (≤ -12 dB), `vocal_clash_score` (≤ 0.30), `true_peak_dbtp` (≤ 0.0 dBTP), và `energy_dip_db` **thích ứng theo chế độ** (`transition_start`: `<= 6.0 dB` hoặc `<= 12.0 dB` cho `drop_to_breakdown`/`vinyl_brake`/`backspin`/`echo_freeze`/`scratch_tone_play`; `cue_in_at_swap`: kiểm tra chặt phách 1 `< 5.0 ms`, sụt trước swap `<= dip_limit`, chống im lặng/suy hao sau swap `<= 3.0 dB`, trần toàn vùng `<= 18.0 dB`; `start_zero_at_swap`: giữ chặt beatgrid bài A và miễn trừ intro `0.00s` của bài B, sụt trước swap `<= dip_limit`, chống im lặng sau swap, trần toàn vùng `<= 24.0 dB`), đồng thời xuất ảnh `transition_plot.png` (và đọc `PreviewMetadata.swap_sec` ở chế độ WAV fallback).
   - Lưu `beat_align_bus_a` **một lần duy nhất** ngay sau Step 2 base routing (trước khi các FX Step 3 hoặc `sampler_events` tác động) và lấy `drums_a_bus` từ `a_drums_clean` để phép đo beat offset luôn chính xác; kiểm tra thêm `mtime` của `samples/*.wav` khi đánh giá stale QC/render.
 
 ### 3.5. Stage 5 — Human-in-the-Loop Auditioning (`src/dijay/preview/`)
@@ -303,6 +312,8 @@ Chạy **1 lần duy nhất** trên bản mix tổng `float32` (cân bằng xuy�
 ├── DEVELOPMENT.md                  # Tài liệu kiến trúc & phát triển (English)
 ├── DEVELOPMENT.vi.md               # Tài liệu kiến trúc & phát triển (Tiếng Việt)
 ├── dijay-mcp.json                  # Cấu hình MCP portable (--directory ., DIJAY_PROJECTS_DIR=./projects)
+├── docs/
+│   └── UPGRADE_PLAN_SWAP_ENTRY_CROSSFADER.md # Tài liệu thiết kế R2/R3 & kết quả kiểm chứng pilot_8tracks
 ├── pyproject.toml                  # Quản lý bằng uv (Python 3.11)
 ├── .python-version                 # 3.11
 ├── src/
@@ -379,15 +390,15 @@ Chạy **1 lần duy nhất** trên bản mix tổng `float32` (cân bằng xuy�
 3. **Màn hình 3 — Bàn Nghe Duyệt Mối Nối (`TransitionDeckPage`):**
    - Hiển thị danh sách setlist đã tự động gom cụm BPM & sắp theo Camelot Wheel (hỗ trợ kéo thả đổi thứ tự).
    - Mỗi khe nối giữa 2 bài (`Bài 1 -> Bài 2`) có:
-     - Trình phát sóng âm **WaveSurfer.js** nghe ngay clip mối nối 30s (`noi_01_02.wav`).
-     - Bộ chọn **Base Transition** (`Bass Swap`, `Drop Cut`, `Virtual Extended`, `Vocal Bridge Mashup`, `Drop-to-Breakdown`) + bộ chọn theo nhóm **17 FX Overlays** (tối đa 2 FX, kèm bộ chỉnh tham số inline cho R1/R2/R4 như `bars`, `mode`, `feedback`, `tail_beats`, `bit_depth`, `pitch_pattern`...) kèm huy hiệu QC xanh/vàng (Beat / Bass / Vocal clash).
+     - Trình phát sóng âm **WaveSurfer.js** nghe ngay clip mối nối 30s (`noi_01_02.wav`) kèm vạch mốc `swap_sec`.
+     - Bộ chọn **Base Transition** (`Bass Swap`, `Drop Cut`, `Virtual Extended`, `Vocal Bridge Mashup`, `Drop-to-Breakdown`), **Chế độ vào bài B** (`transition_start` / `cue_in_at_swap` / `start_zero_at_swap`) + chỉnh `cue_in_bar`, **Đường cong & Tốc độ Crossfader** (`smooth_cosine`..`sharp_cut` × `slow`..`instant` + `crossfader_beats`), cùng bộ chọn theo nhóm **17 FX Overlays** (tối đa 2 FX, kèm bộ chỉnh tham số inline cho R1/R2/R4 như `bars`, `mode`, `feedback`, `tail_beats`, `bit_depth`, `pitch_pattern`...) kèm huy hiệu QC xanh/vàng (Beat / Bass / Vocal clash).
      - **Beat-Synced DJ Sampler Pad & Custom `.wav` Manager:** Upload/nghe thử/xóa file `.wav` (`/api/projects/{project_name}/samples`), gắn one-shot sampler (`airhorn`, `reggae_horn`, `siren`, `dub_siren`, `police_siren`, `laser_zap`, `reverse_cymbal_crash`, `vocal_drop`, `hype_mc`, `custom_wav`) theo từng mối nối (`anchor`, `beat_offset`, `gain_db`, `pitch_semitones`, `snap_subdivision`) hoặc trên thanh sampler toàn set (`track_id`, `bar`, `beat`).
      - Các nút chỉnh nhanh không cần biết kỹ thuật: `Lùi điểm cắt (-8 / -4 nhịp)`, `Tiến điểm cắt (+4 / +8 nhịp)`, `Độ dài chuyển (8 / 16 / 32 nhịp)`.
      - Nút **"Áp dụng & Nghe lại"** → re-render riêng mối nối đó trong ~3 giây!
 4. **Màn hình 4 — Master Hội Trường, Xuất File & Bàn DJ Live (`MasterExportPage` + `LiveDeckPage`):**
    - Chọn profile: **PA Club / Loa Hội Trường (`-10.0 LUFS`)** hoặc **Đăng Video / Streaming (`-14.0 LUFS`)**, tùy chọn nạp 1 bài WAV mẫu cho Matchering 2.0.
    - Nút **So sánh A/B cùng âm lượng (`-12 LUFS`)** giữa bản chưa master và đã master.
-   - Xuất trọn gói `.wav` + `.flac` + `.cue` + copy nhanh Tracklist timestamp, và mở **Bàn DJ Live 60fps** đồng bộ trực quan các cue chuyển bài, 17 FX & sampler events qua `GET /api/projects/{project_name}/live`.
+   - Xuất trọn gói `.wav` + `.flac` + `.cue` + copy nhanh Tracklist timestamp, và mở **Bàn DJ Live 60fps** (`/:slug/play`, `choreography.ts` + `DjMixerCenter.tsx`) đồng bộ `swap_sec`, giữ trạng thái `CUE READY` trên mâm bài B trước điểm swap, chuyển động crossfader theo đường cong/tốc độ, 17 FX & sampler events qua `GET /api/projects/{project_name}/live`.
 
 ---
 
@@ -460,14 +471,14 @@ Chạy **1 lần duy nhất** trên bản mix tổng `float32` (cân bằng xuy�
 1. **Audio Precision Invariant:**
    - **Không bao giờ** convert trung gian sang MP3/M4A lossy hoặc ép xuống `int16` giữa pipeline. Toàn bộ xử lý nội bộ (bao gồm cả resampling/chuẩn hóa `.wav` sampler trong `mixer/sampler.py`) bắt buộc chạy trên `np.float32` (hoặc `float64` ở bộ lọc IIR SOS và `resample_poly`), sample rate chuẩn `44100 Hz`, quy ước **`(2, N)` `float32`** cho mọi bus/stem DSP và zero `NaN`/`Inf`/hard-clipping (`true_peak_dbtp <= 0.0`).
 2. **Zero Phase/Click & Beatgrid Invariants:**
-   - Mọi cắt ghép, loop roll, bass swap, bật/tắt stem, vùng FX (R1/R2/R4), và biên cắt của one-shot sampler đều bắt buộc có cosine micro-fade (`5–15 ms`) để không bao giờ phát ra tiếng click/pop trên dàn loa hội trường.
+   - Mọi cắt ghép, loop roll, bass swap, bật/tắt stem, vùng FX (R1/R2/R4), và biên cắt của one-shot sampler đều bắt buộc có cosine micro-fade (`5–15 ms`) để không bao giờ phát ra tiếng click/pop trên dàn loa hội trường — riêng cạnh vào Beat 1 của bài B tại `swap_sample` ở chế độ `at_swap` (`cue_in_at_swap` / `start_zero_at_swap`) dùng raised-cosine anti-click `<= 2.0 ms` (`<= 88` mẫu) để giữ onset phách 1 `< 5.0 ms` cho Auto-QC.
    - Mọi bộ lọc quét tần số (Filter Sweep, Pitch Riser, Impact Downlifter, Vinyl Brake) phải cập nhật hệ số mượt theo block nhỏ (`64–128 samples`) bằng SVF (`zi` liên tục) để tránh zipper noise.
    - Giữ **single-capture `beat_align_bus_a` guard** và tách `impact_downlifter` / `sampler_events` khỏi `bus_a` để QC beat/bass-swap luôn phản ánh đúng thực tế.
 3. **Caching, Stale Invalidation & Idempotency:**
    - Mọi bước tốn chi phí GPU (Apollo, Stems, `allin1`) phải được cache theo **SHA-256 của file đầu vào + tên model + phiên bản tham số**.
    - Các hàm kiểm tra stale render (`needs_full_render`, `_needs_full_render`, `run_qc_for_project`) phải theo dõi cả `mtime` của `projects/<project>/samples/*.wav` để thay đổi file sample tự động kích hoạt render lại.
 4. **Config-Driven (`mix_plan.json`) & Security Invariants:**
-   - Tuyệt đối không hardcode điểm chuyển, tham số FX hay vị trí sampler trong code; mọi thay đổi cập nhật vào `mix_plan.json` (tương thích ngược 100% với `mix_plan.json` cũ chưa có `sampler_events`).
+   - Tuyệt đối không hardcode điểm chuyển, tham số FX, cửa sổ crossfader hay vị trí sampler trong code; mọi thay đổi cập nhật vào `mix_plan.json` (tương thích ngược 100%: khi thiếu `sampler_events` hoặc thiếu `track_b_entry_mode`, `crossfader_curve`, `crossfader_speed`, `crossfader_beats`, hệ thống tự động giải về `(transition_start, auto, auto, None)` và chạy nhánh DSP cũ khớp từng bit).
    - Mọi `wav_path` của sampler phải được kiểm tra chặt chẽ (chỉ nhận `.wav`, cấm `..`, `\`, `\x00`, ngoài `project_root` / `samples/`).
 5. **Environment Discipline:**
    - Luôn dùng `uv run` với Python 3.11. Không cài gói trực tiếp vào Python hệ thống.

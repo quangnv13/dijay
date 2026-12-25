@@ -81,6 +81,30 @@ class BaseTransitionType(str, Enum):
     DROP_TO_BREAKDOWN = "drop_to_breakdown"
 
 
+class TrackBEntryMode(str, Enum):
+    AT_TRANSITION_START = "transition_start"
+    CUE_IN_AT_SWAP = "cue_in_at_swap"
+    START_ZERO_AT_SWAP = "start_zero_at_swap"
+
+
+class CrossfaderCurve(str, Enum):
+    AUTO = "auto"
+    SMOOTH_COSINE = "smooth_cosine"
+    EQUAL_POWER = "equal_power"
+    LINEAR = "linear"
+    FAST_SLAM = "fast_slam"
+    SHARP_CUT = "sharp_cut"
+
+
+class CrossfaderSpeed(str, Enum):
+    AUTO = "auto"
+    SLOW = "slow"
+    MEDIUM = "medium"
+    FAST = "fast"
+    SLAM = "slam"
+    INSTANT = "instant"
+
+
 class FxOverlayType(str, Enum):
     FILTER_SWEEP = "filter_sweep"
     VOCAL_ECHO_OUT = "vocal_echo_out"
@@ -380,6 +404,10 @@ class TransitionSuggestion(BaseModel):
     transition_bars: int = Field(default=8, ge=1, le=64)
     cue_out_bar: int | None = Field(default=None, ge=1)
     cue_in_bar: int | None = Field(default=None, ge=1)
+    track_b_entry_mode: TrackBEntryMode | None = None
+    crossfader_curve: CrossfaderCurve | None = None
+    crossfader_speed: CrossfaderSpeed | None = None
+    crossfader_beats: float | None = Field(default=None, gt=0.0, le=64.0)
 
     @field_validator("fx_overlays", mode="before")
     @classmethod
@@ -401,6 +429,10 @@ class TransitionSpec(BaseModel):
     bpm_stretch_a_pct: float = 0.0
     bpm_stretch_b_pct: float = 0.0
     camelot_distance: int | None = None
+    track_b_entry_mode: TrackBEntryMode = TrackBEntryMode.AT_TRANSITION_START
+    crossfader_curve: CrossfaderCurve = CrossfaderCurve.AUTO
+    crossfader_speed: CrossfaderSpeed = CrossfaderSpeed.AUTO
+    crossfader_beats: float | None = Field(default=None, gt=0.0, le=64.0)
     notes: str = ""
     director_source: PlanSource = PlanSource.AUTO_SCRIPT
     hard_to_mix: bool = False
@@ -483,6 +515,10 @@ class PreviewMetadata(BaseModel):
     transition_end_sec: float
     downbeat_times_sec: list[float] = Field(default_factory=list)
     wav_path: str
+    swap_sec: float | None = None
+    xf_start_sec: float | None = None
+    xf_end_sec: float | None = None
+    track_b_entry_mode: TrackBEntryMode | None = None
 
 
 class ExportManifest(BaseModel):

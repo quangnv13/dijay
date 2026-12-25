@@ -9,10 +9,13 @@ from dijay.analysis.harmony import camelot_compatibility_score, camelot_distance
 from dijay.config import DijaySettings, get_settings
 from dijay.models import (
     BaseTransitionType,
+    CrossfaderCurve,
+    CrossfaderSpeed,
     CueCandidate,
     FxOverlaySpec,
     FxOverlayType,
     PlanSource,
+    TrackBEntryMode,
     TrackDossier,
     TransitionSpec,
     TransitionSuggestion,
@@ -294,6 +297,46 @@ def _choose_combo(
     return BaseTransitionType.BASS_SWAP, [FxOverlaySpec(fx_type=FxOverlayType.FILTER_SWEEP)]
 
 
+def _recommend_crossfader(
+    base: BaseTransitionType,
+    fx_overlays: Sequence[FxOverlaySpec],
+    c_dist: int,
+    transition_bars: int,
+    vocal_clash_risk: bool,
+) -> tuple[CrossfaderCurve, CrossfaderSpeed, float | None]:
+    """Choose pair-aware crossfader curve, speed, and optional beat width."""
+    fx_set = {fx.fx_type for fx in fx_overlays}
+    if base == BaseTransitionType.DROP_CUT:
+        if any(
+            t in fx_set
+            for t in (
+                FxOverlayType.PITCHED_SNARE_ROLL,
+                FxOverlayType.ECHO_FREEZE,
+                FxOverlayType.VINYL_BRAKE,
+                FxOverlayType.BACKSPIN,
+            )
+        ):
+            return CrossfaderCurve.FAST_SLAM, CrossfaderSpeed.SLAM, None
+        return CrossfaderCurve.SHARP_CUT, CrossfaderSpeed.INSTANT, None
+
+    if base == BaseTransitionType.DROP_TO_BREAKDOWN:
+        return (
+            CrossfaderCurve.SMOOTH_COSINE,
+            CrossfaderSpeed.MEDIUM if int(transition_bars) <= 8 else CrossfaderSpeed.SLOW,
+            None,
+        )
+
+    if c_dist >= 3 or vocal_clash_risk:
+        return CrossfaderCurve.FAST_SLAM, CrossfaderSpeed.FAST, 2.0
+    if c_dist == 2:
+        return CrossfaderCurve.EQUAL_POWER, CrossfaderSpeed.MEDIUM, None
+    return (
+        CrossfaderCurve.EQUAL_POWER,
+        CrossfaderSpeed.SLOW if int(transition_bars) >= 8 else CrossfaderSpeed.MEDIUM,
+        None,
+    )
+
+
 def build_transition_suggestions(
     dossier_a: TrackDossier,
     dossier_b: TrackDossier,
@@ -366,6 +409,9 @@ def build_transition_suggestions(
                     FxOverlaySpec(fx_type=FxOverlayType.VOCAL_ECHO_OUT, params={"delay_beats": 0.75}),
                 ],
                 transition_bars=smooth_bars,
+                track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+                crossfader_curve=CrossfaderCurve.EQUAL_POWER,
+                crossfader_speed=CrossfaderSpeed.SLOW,
             )
         )
         suggestions.append(
@@ -379,6 +425,9 @@ def build_transition_suggestions(
                     FxOverlaySpec(fx_type=FxOverlayType.VOCAL_ECHO_OUT, params={"delay_beats": 0.75, "tail_beats": 6.0}),
                 ],
                 transition_bars=smooth_bars,
+                track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+                crossfader_curve=CrossfaderCurve.EQUAL_POWER,
+                crossfader_speed=CrossfaderSpeed.SLOW,
             )
         )
     else:
@@ -394,6 +443,9 @@ def build_transition_suggestions(
                     FxOverlaySpec(fx_type=FxOverlayType.SPIRAL_OUT, params={"pitch_step_semitones": 0.5}),
                 ],
                 transition_bars=min(16, max_safe_bars),
+                track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+                crossfader_curve=CrossfaderCurve.SMOOTH_COSINE,
+                crossfader_speed=CrossfaderSpeed.MEDIUM,
             )
         )
 
@@ -420,6 +472,9 @@ def build_transition_suggestions(
                 ),
             ],
             transition_bars=punchy_bars,
+            track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+            crossfader_curve=CrossfaderCurve.SHARP_CUT,
+            crossfader_speed=CrossfaderSpeed.INSTANT,
         )
     )
 
@@ -441,6 +496,9 @@ def build_transition_suggestions(
                 FxOverlaySpec(fx_type=FxOverlayType.VOCAL_ECHO_OUT, params={"delay_beats": 0.75}),
             ],
             transition_bars=ext_bars,
+            track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+            crossfader_curve=CrossfaderCurve.EQUAL_POWER,
+            crossfader_speed=CrossfaderSpeed.MEDIUM,
         )
     )
 
@@ -467,6 +525,9 @@ def build_transition_suggestions(
                 ),
             ],
             transition_bars=epic_bars,
+            track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+            crossfader_curve=CrossfaderCurve.FAST_SLAM,
+            crossfader_speed=CrossfaderSpeed.SLAM,
         )
     )
 
@@ -492,6 +553,9 @@ def build_transition_suggestions(
                 ),
             ],
             transition_bars=smooth_bars,
+            track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+            crossfader_curve=CrossfaderCurve.SMOOTH_COSINE,
+            crossfader_speed=CrossfaderSpeed.SLOW,
         )
     )
 
@@ -516,6 +580,73 @@ def build_transition_suggestions(
                 ),
             ],
             transition_bars=punchy_bars,
+            track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+            crossfader_curve=CrossfaderCurve.SHARP_CUT,
+            crossfader_speed=CrossfaderSpeed.INSTANT,
+        )
+    )
+
+    # R2 Track B Entry at swap_sample suggestions
+    kb_b1, vd_b1, _ = _segment_for_bar(dossier_b, 1)
+    quiet_bar1_intro = kb_b1 < 0.45 or vd_b1 > 0.25
+    suggestions.append(
+        TransitionSuggestion(
+            id="swap_cue_in_entry",
+            label=f"Vào Cue-In tại Swap ({punchy_bars} nhịp)",
+            category="creative",
+            reason=(
+                "Giữ bài B im lặng trước swap_sample rồi vào trọn vẹn từ cue_in_bar ngay tại điểm đổi bài."
+            ),
+            base_transition=(
+                BaseTransitionType.DROP_TO_BREAKDOWN
+                if (c_dist >= 2 or vocal_in)
+                else BaseTransitionType.DROP_CUT
+            ),
+            fx_overlays=[
+                FxOverlaySpec(fx_type=FxOverlayType.REVERB_WASH, params={"room_size": 0.85}),
+            ],
+            transition_bars=punchy_bars,
+            cue_in_bar=int(cue_in_bar),
+            track_b_entry_mode=TrackBEntryMode.CUE_IN_AT_SWAP,
+            crossfader_curve=(
+                CrossfaderCurve.SMOOTH_COSINE
+                if (c_dist >= 2 or vocal_in)
+                else CrossfaderCurve.FAST_SLAM
+            ),
+            crossfader_speed=(
+                CrossfaderSpeed.MEDIUM
+                if (c_dist >= 2 or vocal_in)
+                else CrossfaderSpeed.SLAM
+            ),
+        )
+    )
+    suggestions.append(
+        TransitionSuggestion(
+            id="cold_start_0s",
+            label=f"Mở đầu bài B từ 0.00s tại Swap ({punchy_bars} nhịp)",
+            category="emotional" if quiet_bar1_intro else "creative",
+            reason=(
+                "Giữ nguyên đoạn intro/vocal 0.00s của bài B (không nuốt khúc mở đầu) bằng cách kích phát từ sample 0 ngay tại swap_sample."
+            ),
+            base_transition=(
+                BaseTransitionType.DROP_TO_BREAKDOWN
+                if quiet_bar1_intro
+                else BaseTransitionType.DROP_CUT
+            ),
+            fx_overlays=[
+                FxOverlaySpec(fx_type=FxOverlayType.REVERB_WASH, params={"room_size": 0.88}),
+                FxOverlaySpec(
+                    fx_type=FxOverlayType.LONG_DUB_ECHO,
+                    params={"mode": "both", "delay_beats": 0.75, "feedback": 0.78, "tail_beats": 8.0},
+                ),
+            ],
+            transition_bars=punchy_bars,
+            cue_in_bar=1,
+            track_b_entry_mode=TrackBEntryMode.START_ZERO_AT_SWAP,
+            crossfader_curve=(
+                CrossfaderCurve.SMOOTH_COSINE if quiet_bar1_intro else CrossfaderCurve.FAST_SLAM
+            ),
+            crossfader_speed=CrossfaderSpeed.MEDIUM if quiet_bar1_intro else CrossfaderSpeed.SLAM,
         )
     )
 
@@ -664,6 +795,10 @@ def select_transition_spec(
         bpm_stretch_a_pct=float(s_a),
         bpm_stretch_b_pct=float(s_b),
         camelot_distance=int(c_dist),
+        track_b_entry_mode=TrackBEntryMode.AT_TRANSITION_START,
+        crossfader_curve=CrossfaderCurve.AUTO,
+        crossfader_speed=CrossfaderSpeed.AUTO,
+        crossfader_beats=None,
         notes=notes,
         director_source=PlanSource.AUTO_SCRIPT,
         hard_to_mix=hard_to_mix,
@@ -727,6 +862,19 @@ def check_pair_compatibility(
         reasons.append("Potential vocal overlap near best cues; use echo/cut separation")
     else:
         reasons.append("Vocal-safe downbeat cues available")
+    kb_b1, vd_b1, _ = _segment_for_bar(dossier_b, 1)
+    if kb_b1 < 0.45 or vd_b1 > 0.25:
+        reasons.append(
+            "Track B bar 1 opens with a quiet/vocal intro; consider track_b_entry_mode='start_zero_at_swap' or 'cue_in_at_swap'"
+        )
+
+    rec_curve, rec_speed, rec_beats = _recommend_crossfader(
+        base=rec.base_transition,
+        fx_overlays=rec.fx_overlays,
+        c_dist=int(c_dist),
+        transition_bars=int(rec.transition_bars),
+        vocal_clash_risk=vocal_clash_risk,
+    )
 
     return {
         "track_a_id": dossier_a.track_id,
@@ -749,5 +897,9 @@ def check_pair_compatibility(
         "recommended_cue_out_bar": int(rec.cue_out_bar),
         "recommended_cue_in_bar": int(rec.cue_in_bar),
         "recommended_transition_bars": int(rec.transition_bars),
+        "recommended_track_b_entry_mode": rec.track_b_entry_mode.value,
+        "recommended_crossfader_curve": rec_curve.value,
+        "recommended_crossfader_speed": rec_speed.value,
+        "recommended_crossfader_beats": rec_beats,
         "reasons": reasons,
     }
