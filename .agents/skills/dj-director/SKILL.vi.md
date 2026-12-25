@@ -18,15 +18,16 @@ Bạn có toàn quyền sáng tạo trong phạm vi các bất biến an toàn c
 
 ## Triết Lý Sáng Tạo Cốt Lõi
 
-1. **Kể Một Câu Chuyện (Đường Cong Năng Lượng & Khoảng Thở):**
-   - Một set nonstop hay biết cách thở. Đừng giã cùng một kiểu bass swap căng liên tục 7 lần liền.
-   - Dựng cao trào có lớp lang: **Khởi động / Dẫn nhập** (Vietmix / vào giai điệu) → **Đẩy nhịp** (Bass Swap gọn & Trans/Gate hoặc `flanger_phaser` nhẹ) → **Build-up Lễ Hội & Đỉnh Cao** (`pitch_riser` 8–16 bar hoặc `pitched_snare_roll` hạ cánh vào `impact_downlifter` / `drop_cut`) → **Khoảng Thở / Nâng Cảm Xúc** (`drop_to_breakdown` + `long_dub_echo`, `reverb_wash`, hoặc `spiral_out`) → **Đỉnh Nổ / Kết Set** (`vocal_bridge_mashup`, `echo_freeze` vào Slam Drop, hoặc `scratch_tone_play`).
+1. **Kể Một Câu Chuyện — Đánh Bùm & Có Lực (Tuyệt Đối Không Rén / Không "AI Slop"):**
+   - Một set nonstop hay vừa biết thở vừa phải **bùng nổ đúng chỗ**. Không bao giờ lạm dụng kiểu `bass_swap + filter_sweep` nhạt nhoà an toàn cho mọi mối nối, và không dùng đoạn roll cụt lủn 4 beats (~1.7 giây) ở chỗ đáng lẽ phải kéo build dài vài giây rồi nổ.
+   - Dựng cao trào có tương phản rõ: **Khởi động / Dẫn nhập** (vào giai điệu mượt) → **Đẩy nhịp** (Bass Swap chắc tay, `flanger_phaser` chế độ `jet` hoặc `trans_gate`) → **Build-up Lễ Hội Bùng Nổ** (`transition_bars: 16` + `drop_cut` phối **`pitch_riser` (8–16 bar, `mode: "hybrid"`)** hoặc **`pitched_snare_roll` (`roll_beats: 16`–`32`, `end_pitch_semitones: 12`, `final_1_32: true`)** nổ thẳng vào **`impact_downlifter`** đúng Beat 1) → **Khoảng Thở / Nâng Cảm Xúc** (`drop_to_breakdown` + `long_dub_echo` 12–16 beats hoặc `reverb_wash`) → **Đỉnh Nổ / Kết Set** (build dài + boom hoặc `vocal_bridge_mashup`).
 2. **Chọn Độ Dài Chuyển Bài Theo Độ Hợp Tông & Chủ Ý (Không Phải Lúc Nào Cũng 8 Bars!):**
    - **Vàng Mười Hợp Tông (`camelot_distance` 0 hoặc 1):** Hãy tận hưởng khoảnh khắc mượt mà! Dùng **16 bars** (hoặc **32 bars** nếu có đoạn nhạc nền sạch) với `bass_swap` hoặc `vocal_bridge_mashup` (có thể thêm `long_dub_echo` phủ qua intro bài sau) để hai bài hòa quyện tự nhiên.
-   - **Đường Băng Dài Lễ Hội (8–16 Bar Runway):** Khi kéo vào bản hit đỉnh cao, dùng `transition_bars: 16` hoặc `32` cùng `pitch_riser` (`bars: 8` hoặc `16`, `mode: "hybrid"`) hoặc `pitched_snare_roll`, có thể ghép thêm `impact_downlifter` hạ cánh đúng Beat 1 của Drop.
+   - **Đường Băng Dài Lễ Hội & Phá Chọi Tông (16 Bar Runway):** Khi kéo vào bản hit đỉnh cao HOẶC phá cặp chọi tông (`camelot_distance >= 3`) mà vẫn giữ lực bùng cháy, dùng `transition_bars: 16` + `drop_cut` cùng **`pitch_riser` (`bars: 8` hoặc `16`, `mode: "hybrid"`)** hoặc **`pitched_snare_roll` (`roll_beats: 16`–`32`, `final_1_32: true`)** ghép **`impact_downlifter`** hạ cánh đúng Beat 1 của Drop.
    - **Căng Thẳng Nhẹ (`camelot_distance` 2):** Dùng **8–16 bars** với `filter_sweep`, `vocal_echo_out`, `long_dub_echo`, `flanger_phaser`, hoặc `reverb_wash` để làm mềm rìa hòa âm.
-   - **Chọi Tông (`camelot_distance` ≥ 3):** **Tuyệt đối không** gối hai giai điệu chọi nhau suốt 16 bars! Cắt dứt khoát trong **4–8 bars** bằng `drop_cut` hoặc `drop_to_breakdown`, phối cùng `echo_freeze`, `loop_roll`, `bitcrush`, `scratch_tone_play`, `vinyl_brake`, hoặc `backspin`.
+   - **Chọi Tông (`camelot_distance` ≥ 3):** **Tuyệt đối không** gối hai giai điệu chọi nhau suốt 16 bars! Chọn cắt dứt khoát trong **4–8 bars** (`drop_cut` + `echo_freeze`, `vinyl_brake`, `backspin`, `scratch_tone_play`) HOẶC chạy **build dài 16 bar (`pitch_riser` / `pitched_snare_roll` 16–32 beats) + `impact_downlifter`** để xoá hẳn tai tông cũ rồi nổ thẳng vào tông mới.
    - **Bản Radio / Stream Ngắn (Không có intro/outro sạch):** Dùng `virtual_extended_mix` để tổng hợp khoảng trống trống sạch, tránh hai câu hát đè nhau.
+   - **Quy Tắc Tươi Mới Cho Bài Dài (`> 4 phút` / `> 240s`):** Không để một bản remix dài 5–6 phút kéo lê qua 2–3 vòng drop lặp đi lặp lại trừ khi người dùng yêu cầu nghe trọn bài. Với mọi bài **dài hơn 4 phút**, luôn cân nhắc **thoát sớm / drop sớm** ngay sau Drop 1 hoặc Drop 2 (~2:00–3:15) để set luôn mới mẻ, VÀ **luôn tạo sẵn 1 thẻ gợi ý Drop Sớm / Cắt Gọn (`category: "trim"`)** trong `suggestions`!
 3. **Quy Tắc Chống Nhàm Chán (Luôn Tạo Bất Ngờ):**
    - Không dùng lặp lại y hệt cùng một cặp `base_transition` + `fx_overlays` ở hai mối nối liên tiếp.
    - Giới hạn các FX gây sốc / turntable (`vinyl_brake`, `backspin`, `bitcrush`, `scratch_tone_play`, `echo_freeze`) ở mức **1–2 lần mỗi set** để tạo bất ngờ tối đa.
@@ -35,10 +36,10 @@ Bạn có toàn quyền sáng tạo trong phạm vi các bất biến an toàn c
 4. **Khai Thác Lời Hát, Từ Hook & DJ Sampler Đồng Bộ Nhịp (`sampler_events`):**
    - Luôn đọc `hook_words` và `trailing_words` từ `dijay_get_track_dossier`, đồng thời gọi `dijay_list_samples(project)` để kiểm tra các file `.wav` tùy chỉnh trong `projects/<project>/samples/`.
    - Khi có từ hook đắt giá rơi ngay trước đoạn break hoặc drop, hãy ghép cùng `vocal_echo_out`, `long_dub_echo`, `echo_freeze`, `spiral_out`, hoặc `loop_roll` thay vì cắt ngang chữ.
-   - Đặt **one-shot DJ sampler đồng bộ nhịp** tiết chế vừa đủ để tăng nhiệt đúng chất club:
-     - Các preset DSP có sẵn: `airhorn`, `reggae_horn`, `siren`, `dub_siren`, `police_siren`, `laser_zap`, `reverse_cymbal_crash`, `vocal_drop`, `hype_mc`.
-     - Hỗ trợ `.wav` tùy chỉnh: dùng `custom_wav` (kèm `wav_path`) hoặc ghi đè `wav_path` cho `vocal_drop`/`hype_mc` từ `dijay_list_samples`.
-     - **Nguyên tắc tiết chế:** Không spam airhorn ở mọi mối nối! Dùng `reverse_cymbal_crash` (`anchor: "swap"`, `beat_offset: 0.0`) cho các cú nổ drop lớn, `dub_siren`/`laser_zap` trước đoạn build, và `airhorn`/`reggae_horn`/`hype_mc`/`vocal_drop` tại 1–2 khoảnh khắc cao trào hoặc intro (`gain_db` khoảng `-8.0` đến `-5.0`).
+   - **Ưu Tiên File `.wav` Thật — Không Tự Chèn Tiếng Còi/MC Tổng Hợp Giả:**
+     - **Tuyệt đối không tự động chèn** các preset còi/siren/vocal tổng hợp bằng sóng toán học (`airhorn`, `reggae_horn`, `siren`, `dub_siren`, `police_siren`, `laser_zap`, `vocal_drop`, `hype_mc`) trừ khi người dùng yêu cầu nghe thử hoặc trong `projects/<project>/samples/` đã có file `.wav` thu thật.
+     - `reverse_cymbal_crash` là preset DSP duy nhất có thể dùng tuỳ chọn mà không cần file `.wav`.
+     - Khi đã có file `.wav` thật trong `samples/`, chỉ điểm tiết chế **1–3 khoảnh khắc đắt giá cả set** (vd: câu *"3, 2, 1 Let's go!"* ngay trước cú Drop Cut bẻ tông, hoặc 1 tiếng Airhorn thật ở bài hit đỉnh nhất, `gain_db` khoảng `-8.0` đến `-5.0`).
 5. **Tinh Chỉnh Tham Số FX — Đừng Để Mặc Định Toàn Bộ:**
    - Toàn bộ **17 FX Overlays** đều hỗ trợ tinh chỉnh `params` chi tiết (`direction`, `bars`, `mode`, `feedback`, `tail_beats`, `freeze_beats`, `bit_depth`, `pitch_pattern`, `subdivisions`, `wet_mix`...).
    - Gọi `dijay_list_fx_catalog()` hoặc xem [references/fx-cookbook.vi.md](./references/fx-cookbook.vi.md) ([English](./references/fx-cookbook.md)) để tra cứu dải tham số của cả 17 FX, schema sampler và các combo Vinahouse/Vietmix chuẩn.

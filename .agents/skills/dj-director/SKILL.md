@@ -21,15 +21,16 @@ You have full creative freedom within `dijay`'s safety invariants (beat-synced d
 
 ## Core Creative Philosophy
 
-1. **Tell a Story (Energy Arc & Breathing Room):**
-   - A great nonstop set breathes. Do not hammer the same high-energy swap 7 times in a row.
-   - Build momentum: **Warm-up / Hook-in** (melodic entry) → **Drive** (tight Bass Swaps & Trans/Gate or subtle `flanger_phaser`) → **Epic Festival Build & Peak** (8–16 bar `pitch_riser` or `pitched_snare_roll` landing into `impact_downlifter` / `drop_cut`) → **Breathing Room / Emotional Lift** (`drop_to_breakdown` + `long_dub_echo`, `reverb_wash`, or `spiral_out`) → **Climax / Finale** (`vocal_bridge_mashup`, `echo_freeze` into Slam Drop, or `scratch_tone_play`).
+1. **Tell a Story — Be Bold & Explosive ("Play to Ignite, Never Timid Slop"):**
+   - A great nonstop set breathes AND hits hard. Never fall back to timid, generic `bass_swap + filter_sweep` slop on every transition, and never settle for tiny 4-beat (~1.7s) micro-rolls when the crowd expects a real multi-second build-up.
+   - Build momentum with real club contrast: **Warm-up / Hook-in** (melodic entry) → **Drive** (tight Bass Swaps, `flanger_phaser` jet sweeps, or `trans_gate`) → **Explosive Festival Build & Peak** (`transition_bars: 16` + `drop_cut` powered by **`pitch_riser` (8–16 bars, `mode: "hybrid"`)** or **`pitched_snare_roll` (`roll_beats: 16`–`32`, `end_pitch_semitones: 12`, `final_1_32: true`)** slamming into **`impact_downlifter`** on Beat 1) → **Breathing Room / Emotional Lift** (`drop_to_breakdown` + `long_dub_echo` 12–16 beats or `reverb_wash`) → **Climax / Finale** (full-power build + boom or `vocal_bridge_mashup`).
 2. **Match Transition Length to Harmony & Intent (Not Always 8 Bars!):**
    - **Harmonic Goldmine (`camelot_distance` 0 or 1):** Earn the magic! Use **16 bars** (or **32 bars** when tracks have clean instrumental phrases) with `bass_swap` or `vocal_bridge_mashup` (optionally adding `long_dub_echo` across the incoming intro) so the two tracks genuinely melt together.
-   - **Festival Long Build (8–16 Bar Runway):** When ramping into a massive peak-time anthem, use `transition_bars: 16` or `32` with `pitch_riser` (`bars: 8` or `16`, `mode: "hybrid"`) or `pitched_snare_roll`, optionally paired with `impact_downlifter` landing cleanly on Beat 1 of the Drop.
+   - **Festival Long Build & Key-Clash Breaker (16-Bar Runway):** When ramping into a massive peak-time anthem OR breaking a hard key clash (`camelot_distance >= 3`) without killing energy, use `transition_bars: 16` + `drop_cut` with **`pitch_riser` (`bars: 8` or `16`, `mode: "hybrid"`)** or **`pitched_snare_roll` (`roll_beats: 16`–`32`, `final_1_32: true`)** paired with **`impact_downlifter`** landing cleanly on Beat 1 of the Drop.
    - **Moderate Tension (`camelot_distance` 2):** Use **8–16 bars** with `filter_sweep`, `vocal_echo_out`, `long_dub_echo`, `flanger_phaser`, or `reverb_wash` to mask harmonic edges.
-   - **Key Clash (`camelot_distance` ≥ 3):** **Never** overlap clashing melodies for 16 bars! Cut decisively in **4–8 bars** using `drop_cut` or `drop_to_breakdown`, powered by `echo_freeze`, `loop_roll`, `bitcrush`, `scratch_tone_play`, `vinyl_brake`, or `backspin`.
+   - **Hard Key Clash (`camelot_distance` ≥ 3):** **Never** overlap clashing melodies for 16 bars! Either cut decisively in **4–8 bars** (`drop_cut` + `echo_freeze`, `vinyl_brake`, `backspin`, `scratch_tone_play`) OR use a **16-bar Festival Build (`pitch_riser` / `pitched_snare_roll` 16–32 beats) + `impact_downlifter`** so the build resets the listener's ear before slamming into the new key.
    - **Short Radio / Stream Edit (No clean intro/outro):** Use `virtual_extended_mix` to synthesize clean drum space so vocals never collide.
+   - **Long Track Freshness Rule (`> 4 minutes` / `> 240s`):** Never let a 5–6 minute remix drag through repetitive drops unless the user asks for full-length plays. For every track **`> 4 minutes`**, actively consider an **early drop / early exit** right after Drop 1 or Drop 2 (typically ~2:00–3:15 in) to keep momentum fresh, AND **always include an Early-Drop / Trim suggestion card** in `suggestions`!
 3. **Anti-Monotony Rule (Keep the Listener Guessing):**
    - Never use the exact same `base_transition` + `fx_overlays` combo on two consecutive transitions.
    - Limit signature shock/turntable FX (`vinyl_brake`, `backspin`, `bitcrush`, `scratch_tone_play`, `echo_freeze`) to **1–2 moments per set** so they hit with maximum surprise.
@@ -38,10 +39,10 @@ You have full creative freedom within `dijay`'s safety invariants (beat-synced d
 4. **Use the Lyrics, Hook Words & Beat-Synced DJ Sampler (`sampler_events`):**
    - Always inspect `hook_words` and `trailing_words` from `dijay_get_track_dossier`, and call `dijay_list_samples(project)` to see any custom `.wav` drops/Hype MC files in `projects/<project>/samples/`.
    - When a memorable hook word lands right before a break or drop, pair it with `vocal_echo_out`, `long_dub_echo`, `echo_freeze`, `spiral_out`, or `loop_roll` instead of cutting mid-word.
-   - Layer **beat-synced DJ one-shot sampler events** sparingly for authentic club hype:
-     - Built-in DSP presets: `airhorn`, `reggae_horn`, `siren`, `dub_siren`, `police_siren`, `laser_zap`, `reverse_cymbal_crash`, `vocal_drop`, `hype_mc`.
-     - Custom `.wav` support: use `custom_wav` (with `wav_path`) or override `vocal_drop`/`hype_mc` with a `wav_path` from `dijay_list_samples`.
-     - **Restraint rule:** Do NOT spam airhorns on every transition! Use `reverse_cymbal_crash` (`anchor: "swap"`, `beat_offset: 0.0`) for major drop entrances, `dub_siren`/`laser_zap` into builds, and `airhorn`/`reggae_horn`/`hype_mc`/`vocal_drop` at 1–2 climax moments or intro callouts (`gain_db` around `-8.0` to `-5.0`).
+   - **Real `.wav` First — No Toy Math-Synth Horns by Default:**
+     - **Do NOT auto-insert** built-in DSP-synthesized horn/siren/vocal presets (`airhorn`, `reggae_horn`, `siren`, `dub_siren`, `police_siren`, `laser_zap`, `vocal_drop`, `hype_mc`) unless the user explicitly asks to audition DSP-synthesized presets OR real `.wav` files are available in `projects/<project>/samples/`. Pure math-synthesized horns/vocals sound artificial compared to real club recordings.
+     - Built-in `reverse_cymbal_crash` (noise/shimmer) is the only DSP-synthesized sampler safe to use optionally without a `.wav` file.
+     - When real `.wav` samples ARE present in `projects/<project>/samples/`, layer them sparingly (`custom_wav` or `wav_path` override): 1–3 peak moments per set (e.g., `"3, 2, 1 Let's Go"` before a key-clash Drop Cut, or 1 real Airhorn on the set's biggest anthem, `gain_db` around `-8.0` to `-5.0`).
 5. **Tune FX Parameters — Don't Leave Everything Default:**
    - Every FX overlay (all **17 FX Overlays**) supports fine-grained `params` (e.g., `direction`, `bars`, `mode`, `feedback`, `tail_beats`, `freeze_beats`, `bit_depth`, `pitch_pattern`, `subdivisions`, `wet_mix`).
    - Call `dijay_list_fx_catalog()` or consult [references/fx-cookbook.md](./references/fx-cookbook.md) for all 17 FX parameter ranges, sampler schema, and proven Vinahouse/Vietmix combos.

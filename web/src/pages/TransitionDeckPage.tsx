@@ -241,6 +241,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
   const [busySampler, setBusySampler] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dragTrackIdx, setDragTrackIdx] = useState<number | null>(null);
+  const [openEarlyDropIdx, setOpenEarlyDropIdx] = useState<number | null>(null);
 
   const [qcModal, setQcModal] = useState<{
     title: string;
@@ -623,6 +624,11 @@ export const TransitionDeckPage: React.FC<Props> = ({
 
   const handleApplySuggestion = (tr: TransitionSpec, sugg: TransitionSuggestion) => {
     const src: PlanSource = sugg.source || 'auto_script';
+    const currentCueOut = drafts[tr.index]?.cue_out_bar ?? tr.cue_out_bar;
+    const nextCueOut =
+      sugg.category === 'trim' || sugg.category === 'extended'
+        ? (sugg.cue_out_bar ?? currentCueOut)
+        : currentCueOut;
     void handleApplyAndAudition(tr, {
       base_transition: sugg.base_transition,
       fx_overlays: sugg.fx_overlays.map((f) => ({
@@ -630,7 +636,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
         params: f.params || {},
       })),
       transition_bars: sugg.transition_bars,
-      cue_out_bar: sugg.cue_out_bar ?? drafts[tr.index]?.cue_out_bar ?? tr.cue_out_bar,
+      cue_out_bar: nextCueOut,
       cue_in_bar: sugg.cue_in_bar ?? drafts[tr.index]?.cue_in_bar ?? tr.cue_in_bar,
       notes: `${src === 'agent_director' ? 'AI Director' : 'Auto Preset'} [${sugg.label}]: ${sugg.reason}`,
       director_source: src === 'agent_director' ? 'agent_director' : 'user_manual',
@@ -1775,79 +1781,179 @@ export const TransitionDeckPage: React.FC<Props> = ({
                             {hasAgentSuggs ? t('deck.suggAgentTitle') : t('deck.suggScriptTitle')}
                           </span>
                         </div>
-                        {tr.hard_to_mix && (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 ring-1 ring-amber-500/30">
-                            <AlertTriangle className="h-3 w-3" />
-                            {t('deck.hardToMix', {
-                              reason: tr.hard_to_mix_reason || t('deck.hardToMixDefault'),
-                            })}
-                          </span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(() => {
+                            const earlyDropSugg = (tr.suggestions ?? []).find(
+                              (s) => s.category === 'trim' && s.cue_out_bar !== null,
+                            );
+                            if (!earlyDropSugg || earlyDropSugg.cue_out_bar === null) return null;
+                            const isEarlyActive = tr.cue_out_bar <= earlyDropSugg.cue_out_bar;
+                            const isOpen = openEarlyDropIdx === tr.index;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenEarlyDropIdx((prev) =>
+                                    prev === tr.index ? null : tr.index,
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                                  isEarlyActive
+                                    ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/25'
+                                    : isOpen
+                                      ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/60'
+                                      : 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/35 hover:bg-amber-500/25'
+                                }`}
+                              >
+                                <Scissors className="h-3 w-3" />
+                                {isEarlyActive
+                                  ? t('deck.earlyDropApplied', { bar: earlyDropSugg.cue_out_bar })
+                                  : t('deck.earlyDropBadge', { bar: earlyDropSugg.cue_out_bar })}
+                              </button>
+                            );
+                          })()}
+                          {tr.hard_to_mix && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 ring-1 ring-amber-500/30">
+                              <AlertTriangle className="h-3 w-3" />
+                              {t('deck.hardToMix', {
+                                reason: tr.hard_to_mix_reason || t('deck.hardToMixDefault'),
+                              })}
+                            </span>
+                          )}
+                        </div>
                       </div>
 
-                      {tr.suggestions && tr.suggestions.length > 0 && (
-                        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                          {tr.suggestions.map((sugg) => {
-                            const suggFx = sugg.fx_overlays.map((f) => f.fx_type).join(',');
-                            const currFx = tr.fx_overlays.map((f) => f.fx_type).join(',');
-                            const isActive =
-                              tr.base_transition === sugg.base_transition &&
-                              tr.transition_bars === sugg.transition_bars &&
-                              currFx === suggFx &&
-                              (sugg.cue_out_bar === null || tr.cue_out_bar === sugg.cue_out_bar);
-                            const isAgentSugg = sugg.source === 'agent_director';
+                      {(() => {
+                        const earlyDropSugg = (tr.suggestions ?? []).find(
+                          (s) => s.category === 'trim' && s.cue_out_bar !== null,
+                        );
+                        if (!earlyDropSugg || earlyDropSugg.cue_out_bar === null || openEarlyDropIdx !== tr.index) {
+                          return null;
+                        }
+                        const recBar = earlyDropSugg.cue_out_bar;
+                        return (
+                          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                                <Scissors className="h-3.5 w-3.5 text-amber-400" />
+                                <span>
+                                  {t('deck.earlyDropPanelTitle')} — {earlyDropSugg.label}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleApplyAndAudition(tr, {
+                                    cue_out_bar: recBar,
+                                    notes: `Early Drop [Bar ${recBar}]: ${earlyDropSugg.reason}`,
+                                  })
+                                }
+                                className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-40"
+                              >
+                                {t('deck.earlyDropApplyBtn', { bar: recBar })}
+                              </button>
+                            </div>
+                            <p className="text-[11px] text-amber-100/80">{earlyDropSugg.reason}</p>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {[-16, -8, -4, 4, 8].map((delta) => (
+                                  <button
+                                    key={delta}
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      void handleApplyAndAudition(tr, {
+                                        cue_out_bar: Math.max(
+                                          1,
+                                          (drafts[tr.index]?.cue_out_bar ?? tr.cue_out_bar) + delta,
+                                        ),
+                                      })
+                                    }
+                                    className="rounded border border-amber-500/30 bg-zinc-950/70 px-2 py-0.5 text-[11px] font-mono text-amber-200 hover:border-amber-400 disabled:opacity-40"
+                                  >
+                                    {delta > 0 ? `+${delta}` : delta} bar
+                                  </button>
+                                ))}
+                              </div>
+                              <span className="text-[11px] italic text-zinc-400">
+                                {t('deck.earlyDropAgentHint')}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
-                            const badgeTone =
-                              sugg.category === 'aggressive'
-                                ? 'border-rose-500/35 hover:border-rose-400'
-                                : sugg.category === 'extended'
-                                  ? 'border-violet-500/35 hover:border-violet-400'
-                                  : sugg.category === 'trim'
-                                    ? 'border-amber-500/35 hover:border-amber-400'
+                      {(() => {
+                        const styleSuggestions = (tr.suggestions ?? []).filter(
+                          (s) => s.category !== 'trim',
+                        );
+                        if (styleSuggestions.length === 0) return null;
+                        return (
+                          <div
+                            className={`grid gap-2 sm:grid-cols-2 ${
+                              styleSuggestions.length >= 4 ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
+                            }`}
+                          >
+                            {styleSuggestions.map((sugg) => {
+                              const suggFx = sugg.fx_overlays.map((f) => f.fx_type).join(',');
+                              const currFx = tr.fx_overlays.map((f) => f.fx_type).join(',');
+                              const isActive =
+                                tr.base_transition === sugg.base_transition &&
+                                tr.transition_bars === sugg.transition_bars &&
+                                currFx === suggFx;
+                              const isAgentSugg = sugg.source === 'agent_director';
+
+                              const badgeTone =
+                                sugg.category === 'aggressive'
+                                  ? 'border-rose-500/35 hover:border-rose-400'
+                                  : sugg.category === 'extended'
+                                    ? 'border-violet-500/35 hover:border-violet-400'
                                     : sugg.category === 'emotional'
                                       ? 'border-indigo-500/35 hover:border-indigo-400'
                                       : 'border-cyan-500/35 hover:border-cyan-400';
 
-                            return (
-                              <button
-                                key={sugg.id}
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleApplySuggestion(tr, sugg)}
-                                className={`flex flex-col items-start rounded-xl border p-2.5 text-left transition disabled:opacity-40 ${
-                                  isActive
-                                    ? 'border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50'
-                                    : `bg-zinc-950/70 ${badgeTone}`
-                                }`}
-                              >
-                                <div className="flex w-full items-center justify-between gap-1">
-                                  <span className="text-xs font-semibold text-zinc-100">
-                                    {sugg.label}
-                                  </span>
-                                  <span
-                                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                      isActive
-                                        ? 'bg-cyan-500/25 text-cyan-200'
+                              return (
+                                <button
+                                  key={sugg.id}
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleApplySuggestion(tr, sugg)}
+                                  className={`flex flex-col items-start rounded-xl border p-2.5 text-left transition disabled:opacity-40 ${
+                                    isActive
+                                      ? 'border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50'
+                                      : `bg-zinc-950/70 ${badgeTone}`
+                                  }`}
+                                >
+                                  <div className="flex w-full items-center justify-between gap-1">
+                                    <span className="text-xs font-semibold text-zinc-100">
+                                      {sugg.label}
+                                    </span>
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                        isActive
+                                          ? 'bg-cyan-500/25 text-cyan-200'
+                                          : isAgentSugg
+                                            ? 'bg-cyan-500/15 text-cyan-300'
+                                            : 'bg-zinc-800 text-zinc-400'
+                                      }`}
+                                    >
+                                      {isActive
+                                        ? t('deck.suggActive')
                                         : isAgentSugg
-                                          ? 'bg-cyan-500/15 text-cyan-300'
-                                          : 'bg-zinc-800 text-zinc-400'
-                                    }`}
-                                  >
-                                    {isActive
-                                      ? t('deck.suggActive')
-                                      : isAgentSugg
-                                        ? t('deck.suggAi')
-                                        : t('deck.suggAuto')}
-                                  </span>
-                                </div>
-                                <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-400">
-                                  {sugg.reason}
-                                </p>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
+                                          ? t('deck.suggAi')
+                                          : t('deck.suggAuto')}
+                                    </span>
+                                  </div>
+                                  <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-zinc-400">
+                                    {sugg.reason}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                     </div>
                     );
                   })()}
