@@ -281,57 +281,89 @@ export function resolveCrossfaderWindowSec(
     };
   }
 
-  const span = Math.max(0.01, tr.end_sec - tr.start_sec);
-  const beatSec = 60 / Math.max(60, tr.target_bpm || 136);
-  const fadeSec = 0.01;
-  const minWinSec = 64 / 44100;
+  const SR = 44100;
+  const startSec = Number.isFinite(tr.start_sec) ? tr.start_sec : 0;
+  const endSec = Number.isFinite(tr.end_sec) ? tr.end_sec : startSec;
+  const span = Math.max(0.01, endSec - startSec);
+  const safeBpm =
+    typeof tr.target_bpm === 'number' && Number.isFinite(tr.target_bpm) && tr.target_bpm > 0
+      ? Math.max(60, tr.target_bpm)
+      : 136;
+  const beatSec = 60 / safeBpm;
+  const beatN = Math.max(16, Math.round(beatSec * SR));
+  const overlapN = Math.max(64, Math.round(span * SR));
+  const safeSwapSec = Number.isFinite(swapSec) ? swapSec : startSec + span * 0.5;
   const swRel = clamp(
-    swapSec - tr.start_sec,
+    safeSwapSec - startSec,
     Math.min(0.001, span * 0.5),
     Math.max(0.001, span - 0.001),
   );
+  const swapSample = clamp(Math.round(swRel * SR), 1, overlapN - 1);
+  const fadeN = Math.min(
+    Math.max(16, Math.round(0.01 * SR)),
+    Math.max(16, Math.floor(swapSample / 3)),
+    Math.max(16, Math.floor((overlapN - swapSample) / 3)),
+  );
 
-  let xfStartRel = 0;
-  let xfEndRel = span;
+  let xfStartSample = 0;
+  let xfEndSample = overlapN;
 
   if (cfBeats !== null) {
-    const win = Math.max(Math.min(span, minWinSec), Math.min(span, cfBeats * beatSec));
-    if ((effSpeed === 'slam' || effSpeed === 'instant') && win <= swRel) {
-      xfEndRel = swRel;
-      xfStartRel = Math.max(0, xfEndRel - win);
+    const winSamples = Math.max(
+      Math.min(overlapN, 64),
+      Math.min(overlapN, Math.round(cfBeats * beatN)),
+    );
+    if ((effSpeed === 'slam' || effSpeed === 'instant') && winSamples <= swapSample) {
+      xfEndSample = swapSample;
+      xfStartSample = Math.max(0, xfEndSample - winSamples);
     } else {
-      xfStartRel = Math.max(0, Math.min(span - win, swRel - win * 0.5));
-      xfEndRel = Math.min(span, xfStartRel + win);
+      xfStartSample = Math.max(
+        0,
+        Math.min(overlapN - winSamples, swapSample - Math.floor(winSamples / 2)),
+      );
+      xfEndSample = Math.min(overlapN, xfStartSample + winSamples);
     }
   } else if (effSpeed === 'slow') {
-    xfStartRel = 0;
-    xfEndRel = span;
+    xfStartSample = 0;
+    xfEndSample = overlapN;
   } else if (effSpeed === 'medium') {
-    const win = Math.min(span, Math.max(0.01, 8 * beatSec));
-    xfStartRel = Math.max(0, Math.min(span - win, swRel - win * 0.5));
-    xfEndRel = xfStartRel + win;
+    const winSamples = Math.min(overlapN, Math.max(2, 8 * beatN));
+    xfStartSample = Math.max(
+      0,
+      Math.min(overlapN - winSamples, swapSample - Math.floor(winSamples / 2)),
+    );
+    xfEndSample = xfStartSample + winSamples;
   } else if (effSpeed === 'fast') {
-    const win = Math.min(span, Math.max(0.01, 2 * beatSec));
-    xfStartRel = Math.max(0, Math.min(span - win, swRel - win * 0.5));
-    xfEndRel = xfStartRel + win;
+    const winSamples = Math.min(overlapN, Math.max(2, 2 * beatN));
+    xfStartSample = Math.max(
+      0,
+      Math.min(overlapN - winSamples, swapSample - Math.floor(winSamples / 2)),
+    );
+    xfEndSample = xfStartSample + winSamples;
   } else if (effSpeed === 'slam') {
-    const win = Math.min(swRel, Math.max(Math.min(swRel, 4 * fadeSec), 0.5 * beatSec));
-    xfStartRel = Math.max(0, swRel - win);
-    xfEndRel = swRel;
+    const winSamples = Math.min(
+      swapSample,
+      Math.max(Math.min(swapSample, 4 * fadeN), Math.round(0.5 * beatN)),
+    );
+    xfStartSample = Math.max(0, swapSample - winSamples);
+    xfEndSample = swapSample;
   } else if (effSpeed === 'instant') {
-    const win = Math.min(swRel, Math.max(Math.min(swRel, minWinSec), 1.5 * fadeSec));
-    xfStartRel = Math.max(0, swRel - win);
-    xfEndRel = swRel;
+    const winSamples = Math.min(
+      swapSample,
+      Math.max(Math.min(swapSample, 64), Math.round(1.5 * fadeN)),
+    );
+    xfStartSample = Math.max(0, swapSample - winSamples);
+    xfEndSample = swapSample;
   }
 
-  if (xfEndRel <= xfStartRel) {
-    xfStartRel = Math.max(0, Math.min(span - 0.002, xfStartRel));
-    xfEndRel = Math.min(span, xfStartRel + 0.002);
+  if (xfEndSample <= xfStartSample) {
+    xfStartSample = Math.max(0, Math.min(overlapN - 2, xfStartSample));
+    xfEndSample = Math.min(overlapN, xfStartSample + 2);
   }
 
   return {
-    xfStartSec: tr.start_sec + xfStartRel,
-    xfEndSec: tr.start_sec + xfEndRel,
+    xfStartSec: startSec + xfStartSample / SR,
+    xfEndSec: startSec + xfEndSample / SR,
     resolvedCurve,
     effSpeed,
   };

@@ -236,6 +236,19 @@ interface DraftTransitionEdit {
   crossfader_curve: CrossfaderCurve;
   crossfader_speed: CrossfaderSpeed;
   crossfader_beats: number | null;
+  crossfader_beats_input: string;
+}
+
+function formatCrossfaderBeatsInput(value: number | null | undefined): string {
+  return value != null && Number.isFinite(value) ? String(value) : '';
+}
+
+function parseCrossfaderBeatsInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0.25, Math.min(64, num));
 }
 
 function cloneOverlaySpecs(overlays: FxOverlaySpec[] | undefined): FxOverlaySpec[] {
@@ -305,6 +318,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
         crossfader_curve: tr.crossfader_curve ?? 'auto',
         crossfader_speed: tr.crossfader_speed ?? 'auto',
         crossfader_beats: tr.crossfader_beats ?? null,
+        crossfader_beats_input: formatCrossfaderBeatsInput(tr.crossfader_beats),
       };
     }
     setDrafts(nextDrafts);
@@ -649,7 +663,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
       crossfader_beats:
         overridePatch && 'crossfader_beats' in overridePatch
           ? (overridePatch.crossfader_beats ?? null)
-          : draft.crossfader_beats,
+          : parseCrossfaderBeatsInput(draft.crossfader_beats_input),
       ...(overridePatch?.notes !== undefined ? { notes: overridePatch.notes } : {}),
       ...(overridePatch?.director_source !== undefined
         ? { director_source: overridePatch.director_source }
@@ -686,6 +700,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
         crossfader_curve: res.transition.crossfader_curve ?? 'auto',
         crossfader_speed: res.transition.crossfader_speed ?? 'auto',
         crossfader_beats: res.transition.crossfader_beats ?? null,
+        crossfader_beats_input: formatCrossfaderBeatsInput(res.transition.crossfader_beats),
       });
 
       const job = await renderPreviewJob(projectName, {
@@ -1759,6 +1774,7 @@ export const TransitionDeckPage: React.FC<Props> = ({
                 crossfader_curve: tr.crossfader_curve ?? 'auto',
                 crossfader_speed: tr.crossfader_speed ?? 'auto',
                 crossfader_beats: tr.crossfader_beats ?? null,
+                crossfader_beats_input: formatCrossfaderBeatsInput(tr.crossfader_beats),
               };
               const isBusy = busyIndex === tr.index;
               const isAgentActive =
@@ -2535,24 +2551,24 @@ export const TransitionDeckPage: React.FC<Props> = ({
                             <label className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
                               <span>{t('deck.xfBeatsLabel')}</span>
                               <input
-                                type="number"
-                                min={0.25}
-                                max={64}
-                                step={0.25}
+                                type="text"
+                                inputMode="decimal"
                                 placeholder={t('deck.xfBeatsPlaceholder')}
-                                value={draft.crossfader_beats ?? ''}
+                                value={draft.crossfader_beats_input}
                                 onChange={(e) => {
                                   const raw = e.target.value.trim();
-                                  if (!raw) {
-                                    updateDraft(tr.index, { crossfader_beats: null });
-                                    return;
-                                  }
-                                  const num = Number(raw);
-                                  if (Number.isFinite(num)) {
-                                    updateDraft(tr.index, {
-                                      crossfader_beats: Math.max(0.25, Math.min(64, num)),
-                                    });
-                                  }
+                                  if (raw !== '' && !/^\d*\.?\d*$/.test(raw)) return;
+                                  updateDraft(tr.index, {
+                                    crossfader_beats_input: raw,
+                                    crossfader_beats: parseCrossfaderBeatsInput(raw),
+                                  });
+                                }}
+                                onBlur={() => {
+                                  const clamped = parseCrossfaderBeatsInput(draft.crossfader_beats_input);
+                                  updateDraft(tr.index, {
+                                    crossfader_beats: clamped,
+                                    crossfader_beats_input: formatCrossfaderBeatsInput(clamped),
+                                  });
                                 }}
                                 className="w-24 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-right text-[11px] text-zinc-100"
                               />

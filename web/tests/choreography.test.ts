@@ -296,3 +296,54 @@ test('4. Crossfader speed/curve windows, contrast, pre-swap FX, and outDeck B po
   assert.equal(computeLiveDeckState(45, flippedPayload, true).crossfader, 1);
   assert.equal(computeLiveDeckState(48.5, flippedPayload, true).crossfader, -1);
 });
+
+test('5. Integer-sample parity for crossfader_beats boundary cliffs (128 BPM 8/32 bars & 145 BPM 32 bars)', () => {
+  const SR = 44100;
+
+  // Case 1: bpm=128, bars=8, cf_beats=16 -> beatN=20672, overlapN=661500, swapSample=330750, winSamples=330752 > swapSample
+  // Must fall into centered branch (NOT end-at-swap) for both 'slam' and 'instant'
+  for (const speed of ['slam', 'instant'] as const) {
+    const tr128_8 = makeBasePayload({
+      start_sec: 40,
+      end_sec: 55,
+      swap_sec: 47.5,
+      target_bpm: 128,
+      transition_bars: 8,
+      crossfader_speed: speed,
+      crossfader_beats: 16,
+    }).transitions[0];
+    const win = resolveCrossfaderWindowSec(tr128_8);
+    assert.equal(win.xfStartSec, 40 + 165374 / SR, `128 BPM 8 bars ${speed} xfStartSec`);
+    assert.equal(win.xfEndSec, 40 + 496126 / SR, `128 BPM 8 bars ${speed} xfEndSec`);
+    assert.ok(win.xfStartSec < 43.75 && win.xfEndSec > 51.25);
+  }
+
+  // Case 2: bpm=128, bars=32, speed='slam', cf_beats=64 -> beatN=20672, overlapN=2646000, swapSample=1323000, winSamples=1323008 > swapSample
+  const tr128_32 = makeBasePayload({
+    start_sec: 40,
+    end_sec: 100,
+    swap_sec: 70,
+    target_bpm: 128,
+    transition_bars: 32,
+    crossfader_speed: 'slam',
+    crossfader_beats: 64,
+  }).transitions[0];
+  const win128_32 = resolveCrossfaderWindowSec(tr128_32);
+  assert.equal(win128_32.xfStartSec, 40 + 661496 / SR);
+  assert.equal(win128_32.xfEndSec, 40 + 1984504 / SR);
+
+  // Case 3: bpm=145, bars=32, speed='slam', cf_beats=64 -> beatN=18248, overlapN=2335779, swapSample=1167890, winSamples=1167872 <= swapSample
+  // Opposite side of the boundary: must end cleanly at swapSample
+  const tr145_32 = makeBasePayload({
+    start_sec: 40,
+    end_sec: 40 + 2335779 / SR,
+    swap_sec: 40 + 1167890 / SR,
+    target_bpm: 145,
+    transition_bars: 32,
+    crossfader_speed: 'slam',
+    crossfader_beats: 64,
+  }).transitions[0];
+  const win145_32 = resolveCrossfaderWindowSec(tr145_32);
+  assert.equal(win145_32.xfEndSec, 40 + 1167890 / SR);
+  assert.equal(win145_32.xfStartSec, 40 + (1167890 - 1167872) / SR);
+});
