@@ -20,6 +20,7 @@ import type {
   TransitionSpec,
 } from '../types/dijay';
 import type { StageConfig, StageConfigResponse } from '../stage/types';
+import { StageAudioEnvelope } from '../stage/envelope';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -500,4 +501,14 @@ export async function deleteStageLogo(projectName: string | null): Promise<void>
   if (!res.ok && res.status !== 204 && res.status !== 404) {
     throw new Error(`${res.status} ${res.statusText}`);
   }
+}
+
+export async function fetchStageEnvelope(projectName: string): Promise<StageAudioEnvelope | null> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectName)}/stage/envelope`,
+    { cache: 'no-cache' },
+  );
+  if (!res.ok) return null;
+  const buf = await res.arrayBuffer();
+  return StageAudioEnvelope.fromArrayBuffer(buf);
 }

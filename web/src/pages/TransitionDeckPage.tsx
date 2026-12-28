@@ -137,13 +137,13 @@ const FX_LABEL_BY_TYPE: Record<FxOverlayType, string> = Object.fromEntries(
 const SAMPLER_SOUNDS: Array<{ value: SamplerSoundType; label: string }> = [
   { value: 'airhorn', label: 'Airhorn (Triple)' },
   { value: 'reggae_horn', label: 'Reggae Horn' },
-  { value: 'siren', label: 'Siren' },
-  { value: 'dub_siren', label: 'Dub Siren' },
-  { value: 'police_siren', label: 'Police Siren' },
-  { value: 'laser_zap', label: 'Laser Zap' },
+  { value: 'siren', label: 'Siren (Kéo 4 — Real WAV)' },
+  { value: 'dub_siren', label: 'Dub Siren (Jet Sweep — Real WAV)' },
+  { value: 'police_siren', label: 'Police Siren (Wind Whistle — Real WAV)' },
+  { value: 'laser_zap', label: 'Sword Slash / Laser (Real WAV)' },
   { value: 'reverse_cymbal_crash', label: 'Reverse Cymbal + Crash' },
-  { value: 'vocal_drop', label: 'Vocal Drop' },
-  { value: 'hype_mc', label: 'Hype MC' },
+  { value: 'vocal_drop', label: 'Vocal Drop (Are You Ready — Real WAV)' },
+  { value: 'hype_mc', label: 'Hype MC (Hey To Lên — Real WAV)' },
   { value: 'custom_wav', label: 'Custom .WAV' },
 ];
 

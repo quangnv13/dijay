@@ -4,11 +4,15 @@ import type { LiveDeckState } from '../../live/choreography';
 export type VisualizerMode = 'nebula' | 'spectrum' | 'vortex';
 
 export interface AudioMetrics {
-  bass: number; // 0..1
+  bass: number; // 0..1 (smoothed for deck UI)
   mid: number; // 0..1
   high: number; // 0..1
   rms: number; // 0..1
   kickFlash: number; // 0..1
+  rawBass?: number; // 0..1 unsmoothed instant sub-bass for zero-lag Stage LED sync
+  rawMid?: number;
+  rawHigh?: number;
+  instantKick?: number; // 1.0 on exact kick onset frame, else 0
 }
 
 interface Props {
@@ -139,10 +143,12 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
         analyser.getByteTimeDomainData(timeData);
 
         const binCount = freqData.length;
-        // 44.1kHz / 2048 ~ 21.5Hz per bin
-        const bassEnd = Math.min(binCount, 8);
-        const midEnd = Math.min(binCount, 96);
-        const highEnd = Math.min(binCount, 380);
+        const sr = analyser.context?.sampleRate || 44100;
+        const hzPerBin = sr / Math.max(1, analyser.fftSize);
+        // Exact Hz-based bands: 25-115 Hz isolates pure Sub-Bass & Kick punch
+        const bassEnd = Math.min(binCount, Math.max(3, Math.round(115 / hzPerBin) + 1));
+        const midEnd = Math.min(binCount, Math.max(bassEnd + 4, Math.round(2100 / hzPerBin)));
+        const highEnd = Math.min(binCount, Math.max(midEnd + 8, Math.round(8500 / hzPerBin)));
 
         let bSum = 0;
         for (let i = 1; i < bassEnd; i++) bSum += freqData[i];
@@ -191,7 +197,9 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
 
       const bassDelta = rawBass - prevBass;
       prevBass = rawBass;
-      if (bassDelta > 0.13 && rawBass > 0.52) {
+      let instantKick = 0;
+      if (bassDelta > 0.085 && rawBass > 0.44) {
+        instantKick = 1.0;
         kickFlash = 1.0;
         shockwaves.push({
           radius: Math.min(w, h) * 0.08,
@@ -206,6 +214,7 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
       // Manual FX pad visual burst
       if (burstSignalRef.current !== lastBurstSeen) {
         lastBurstSeen = burstSignalRef.current;
+        instantKick = 1.0;
         kickFlash = 1.0;
         shockwaves.push({
           radius: Math.min(w, h) * 0.05,
@@ -222,6 +231,10 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
         high: smoothHigh,
         rms: smoothRms,
         kickFlash,
+        rawBass,
+        rawMid,
+        rawHigh,
+        instantKick,
       };
 
       // Export 64-bin downsampled FFT for real-time Stage LED sync
@@ -231,10 +244,11 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
           stageFftRef.current = new Array<number>(64).fill(0);
         }
         const dst = stageFftRef.current;
+        const maxSpan = Math.max(64, Math.floor(freqData.length * 0.48));
         for (let i = 0; i < 64; i++) {
           const binIdx = Math.min(
             freqData.length - 1,
-            Math.floor(Math.pow(i / 64, 1.45) * 240) + 1,
+            Math.floor(Math.pow(i / 64, 1.45) * maxSpan) + 1,
           );
           dst[i] = freqData[binIdx] || 0;
         }

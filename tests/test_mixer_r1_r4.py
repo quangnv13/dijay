@@ -484,6 +484,32 @@ def test_r3_all_built_in_sampler_sounds(sound: SamplerSoundType) -> None:
     assert float(np.max(np.abs(buf[:, -1]))) < 0.02
 
 
+def test_r3_builtin_real_wav_samples_and_dsp_fallback() -> None:
+    from dijay.mixer.sampler import (
+        BUILTIN_PRESET_WAVS,
+        get_builtin_sample_path,
+        list_builtin_sample_files,
+    )
+
+    files = list_builtin_sample_files()
+    assert len(files) >= 8
+    for sound, fname in BUILTIN_PRESET_WAVS.items():
+        path = get_builtin_sample_path(sound)
+        assert path is not None and path.name == fname and path.is_file()
+        real_buf = synthesize_sampler_sound(sound, sr=SR, bpm=136.0)
+        dsp_buf = synthesize_sampler_sound(
+            sound, sr=SR, bpm=136.0, params={"use_dsp_fallback": True}
+        )
+        assert real_buf.shape[0] == 2 and dsp_buf.shape[0] == 2
+        assert real_buf.shape != dsp_buf.shape or not np.allclose(real_buf, dsp_buf)
+
+    # Variant selection ("short" hey & "buildup" keo gio)
+    short_hey = get_builtin_sample_path(SamplerSoundType.HYPE_MC, {"variant": "short"})
+    buildup = get_builtin_sample_path(SamplerSoundType.SIREN, {"variant": "buildup"})
+    assert short_hey is not None and short_hey.name == "vocal_hey_short.wav"
+    assert buildup is not None and buildup.name == "fx_club_buildup_keogio.wav"
+
+
 def test_r3_reverse_cymbal_alignment_custom_wav_pitch_and_security(tmp_path: Path) -> None:
     proj_root = tmp_path / "proj"
     samples_dir = proj_root / "samples"

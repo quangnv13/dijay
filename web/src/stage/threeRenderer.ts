@@ -26,6 +26,7 @@ const ECLIPSE_CORONA_FRAG = /* glsl */ `
   uniform float uMid;
   uniform float uHigh;
   uniform float uPunch;
+  uniform float uAccentPulse;
   uniform float uDepth;
   uniform vec3 uPrimary;
   uniform vec3 uSecondary;
@@ -37,8 +38,9 @@ const ECLIPSE_CORONA_FRAG = /* glsl */ `
   uniform vec3 uRightZone;  // xy = center UV, z = base radius (in height units)
 
   // Up to 4 active ease-out shockwaves: x = progress (0..1), y = alpha
-  uniform vec4 uWavesA; // wave0.x, wave0.y, wave1.x, wave1.y
-  uniform vec4 uWavesB; // wave2.x, wave2.y, wave3.x, wave3.y
+  uniform vec4 uWavesA;    // wave0.x, wave0.y, wave1.x, wave1.y
+  uniform vec4 uWavesB;    // wave2.x, wave2.y, wave3.x, wave3.y
+  uniform vec4 uWaveThick; // thickness multiplier per wave: 1.0 = THICK bass wave, 0.22 = THIN mid/high ripple
 
   varying vec2 vUv;
 
@@ -86,8 +88,10 @@ const ECLIPSE_CORONA_FRAG = /* glsl */ `
     float r = length(p);
     float ang = atan(p.y, p.x);
 
-    // Elastic bass swell
-    float radius = baseR * (1.0 + uPunch * (isHero > 0.5 ? 0.24 : 0.2) + uBass * 0.07);
+    // Clear Bass-vs-Other scale hierarchy:
+    // - BASS punch swells eclipse boldly (+32% center, +25% wings)
+    // - Mid/High accent only gives a delicate +4% micro-breath
+    float radius = baseR * (1.0 + uPunch * (isHero > 0.5 ? 0.32 : 0.25) + uAccentPulse * 0.04 + pow(uBass, 1.8) * 0.05);
 
     // Seamless polar coordinates for swirling plasma fluid corona
     vec2 unitDir = p / max(r, 0.0001);
@@ -134,26 +138,31 @@ const ECLIPSE_CORONA_FRAG = /* glsl */ `
     float innerRim = exp(-pow((r - radius * 0.98) / max(0.005, radius * 0.045), 2.0));
     outCol += mix(colMain, vec3(1.0), 0.65) * innerRim * (0.65 + uPunch * 0.55);
 
-    // 6. Analytic ease-out expanding shockwave rings radiating outward
-    float maxWaveSpan = radius * (isHero > 0.5 ? 2.55 : 2.25);
+    // 6. Analytic ease-out expanding shockwave rings: THICK on bass, RAZOR-THIN on mid/high
+    float maxWaveSpan = radius * (isHero > 0.5 ? 2.65 : 2.3);
     vec2 waves[4];
     waves[0] = uWavesA.xy;
     waves[1] = uWavesA.zw;
     waves[2] = uWavesB.xy;
     waves[3] = uWavesB.zw;
+    float thicks[4];
+    thicks[0] = uWaveThick.x;
+    thicks[1] = uWaveThick.y;
+    thicks[2] = uWaveThick.z;
+    thicks[3] = uWaveThick.w;
     for (int i = 0; i < 4; i++) {
       float prog = waves[i].x;
       float wAlpha = waves[i].y;
+      float tMul = thicks[i];
       if (wAlpha > 0.01) {
-        // Ease-out curve: fast launch, gently slowing toward edges
         float eased = 1.0 - pow(1.0 - clamp(prog, 0.0, 1.0), 2.35);
         float wR = radius * 1.03 + eased * maxWaveSpan;
         float wDist = abs(r - wR);
-        float wThick = radius * (0.045 * (1.0 - prog * 0.45) + 0.012);
-        float wGlow = exp(-wDist * wDist / max(0.00008, wThick * wThick * 2.4));
-        float wCore = exp(-wDist * wDist / max(0.00002, wThick * wThick * 0.35));
-        vec3 wCol = mix(colMain, vec3(1.0), wCore * 0.5);
-        outCol += wCol * (wGlow * 0.48 + wCore * 0.65) * wAlpha * (isHero > 0.5 ? 1.0 : 0.78);
+        float wThick = radius * (0.068 * tMul * (1.0 - prog * 0.45) + 0.008 * tMul);
+        float wGlow = exp(-wDist * wDist / max(0.00004, wThick * wThick * 2.5));
+        float wCore = exp(-wDist * wDist / max(0.00001, wThick * wThick * 0.32));
+        vec3 wCol = mix(tMul > 0.5 ? colMain : colSub, vec3(1.0), wCore * (tMul > 0.5 ? 0.65 : 0.25));
+        outCol += wCol * (wGlow * (0.45 + tMul * 0.3) + wCore * (0.35 + tMul * 0.5)) * wAlpha * (isHero > 0.5 ? 1.0 : 0.78);
       }
     }
 
@@ -284,6 +293,8 @@ interface EclipseWaveSlot {
   active: boolean;
   progress: number;
   alpha: number;
+  thickness: number; // 1.0 = thick bass wave, 0.22 = thin mid/high ripple
+  speed: number;
 }
 
 export class StageThreeEngine {
@@ -302,9 +313,12 @@ export class StageThreeEngine {
     active: false,
     progress: 0,
     alpha: 0,
+    thickness: 1.0,
+    speed: 0.72,
   }));
   private nextWaveIdx = 0;
   private lastKickSeen = 0;
+  private lastAccentSeen = 0;
 
   // Scene 2: Silky 3D Wave Terrain + Volumetric Horizon Portal
   private terrainScene: THREE.Scene;
@@ -340,6 +354,7 @@ export class StageThreeEngine {
       uMid: { value: 0 },
       uHigh: { value: 0 },
       uPunch: { value: 0 },
+      uAccentPulse: { value: 0 },
       uDepth: { value: 1 },
       uPrimary: { value: new THREE.Color('#00f0ff') },
       uSecondary: { value: new THREE.Color('#ff00e5') },
@@ -349,6 +364,7 @@ export class StageThreeEngine {
       uRightZone: { value: new THREE.Vector3(0.875, 0.5, 0.16) },
       uWavesA: { value: new THREE.Vector4(0, 0, 0, 0) },
       uWavesB: { value: new THREE.Vector4(0, 0, 0, 0) },
+      uWaveThick: { value: new THREE.Vector4(1, 1, 1, 1) },
     };
 
     const eclipseMat = new THREE.ShaderMaterial({
@@ -507,20 +523,32 @@ export class StageThreeEngine {
         wingR,
       );
 
-      // Trigger smooth ease-out analytic shockwave on every bass beat
+      // Trigger THICK bass shockwave on kick, or THIN delicate ripple on mid/high accent
       if (state.lastKickMs !== this.lastKickSeen && state.lastKickMs > 0) {
         this.lastKickSeen = state.lastKickMs;
         const slot = this.eclipseWaves[this.nextWaveIdx];
         this.nextWaveIdx = (this.nextWaveIdx + 1) % this.eclipseWaves.length;
         slot.active = true;
         slot.progress = 0;
-        slot.alpha = 0.92;
+        slot.alpha = 0.96;
+        slot.thickness = 1.05;
+        slot.speed = 0.72;
+      } else if (state.lastAccentMs !== this.lastAccentSeen && state.lastAccentMs > 0) {
+        this.lastAccentSeen = state.lastAccentMs;
+        const slot = this.eclipseWaves[this.nextWaveIdx];
+        this.nextWaveIdx = (this.nextWaveIdx + 1) % this.eclipseWaves.length;
+        slot.active = true;
+        slot.progress = 0;
+        slot.alpha = 0.46;
+        slot.thickness = 0.22;
+        slot.speed = 0.58;
       }
 
       for (const w of this.eclipseWaves) {
         if (!w.active) continue;
-        w.progress += dt * 0.72;
-        w.alpha = Math.max(0, Math.pow(1 - Math.min(1, w.progress), 1.55) * 0.92);
+        w.progress += dt * w.speed;
+        const peak = w.thickness > 0.5 ? 0.96 : 0.46;
+        w.alpha = Math.max(0, Math.pow(1 - Math.min(1, w.progress), 1.55) * peak);
         if (w.progress >= 1.0) {
           w.active = false;
           w.alpha = 0;
@@ -539,12 +567,19 @@ export class StageThreeEngine {
         this.eclipseWaves[3].progress,
         this.eclipseWaves[3].alpha,
       );
+      this.eclipseUniforms.uWaveThick.value.set(
+        this.eclipseWaves[0].thickness,
+        this.eclipseWaves[1].thickness,
+        this.eclipseWaves[2].thickness,
+        this.eclipseWaves[3].thickness,
+      );
 
       this.eclipseUniforms.uTime.value = state.phase;
       this.eclipseUniforms.uBass.value = bass;
       this.eclipseUniforms.uMid.value = mid;
       this.eclipseUniforms.uHigh.value = high;
       this.eclipseUniforms.uPunch.value = punch;
+      this.eclipseUniforms.uAccentPulse.value = Math.min(1.2, state.accentPulse * reactivity);
       this.eclipseUniforms.uDepth.value = depth;
       this.eclipseUniforms.uPrimary.value.copy(primaryColor);
       this.eclipseUniforms.uSecondary.value.copy(secondaryColor);
@@ -552,13 +587,14 @@ export class StageThreeEngine {
 
       this.renderer.render(this.eclipseScene, this.orthoCamera);
     } else {
-      // webgl_cyber_grid: Silky shaded liquid wave terrain + dreamy horizon halo
-      const targetCamZ = 12.2 - punch * 1.35;
+      // webgl_cyber_grid: Strong camera & portal zoom on BASS, calm steady glide on mid/high
+      const accent = Math.min(1.2, state.accentPulse * reactivity);
+      const targetCamZ = 12.2 - punch * 1.9 - accent * 0.18;
       this.smoothCamZ += (targetCamZ - this.smoothCamZ) * (1 - Math.pow(0.76, frameScale));
 
       this.perspCamera.position.set(
         Math.sin(state.phase * 0.22) * 0.95 * depth,
-        2.15 + Math.sin(state.phase * 0.36) * 0.22 + punch * 0.38,
+        2.15 + Math.sin(state.phase * 0.36) * 0.22 + punch * 0.48 + accent * 0.06,
         this.smoothCamZ,
       );
       this.perspCamera.lookAt(0, 0.35, -15);
@@ -574,11 +610,11 @@ export class StageThreeEngine {
 
       this.portalAuraMat.uniforms.uColorA.value.copy(primaryColor);
       this.portalAuraMat.uniforms.uColorB.value.copy(secondaryColor);
-      this.portalAuraMat.uniforms.uIntensity.value = 0.58 + punch * 0.45;
+      this.portalAuraMat.uniforms.uIntensity.value = 0.5 + punch * 0.58 + accent * 0.1;
 
       this.portalOuterMat.color.copy(primaryColor);
       this.portalInnerMat.color.copy(secondaryColor);
-      const portalScale = 1 + punch * 0.26 + bass * 0.08;
+      const portalScale = 1 + punch * 0.34 + accent * 0.045 + Math.pow(bass, 1.8) * 0.05;
       this.portalGroup.scale.setScalar(portalScale);
       this.portalGroup.children[1].rotation.z += dt * (0.2 + bass * 0.4);
       this.portalGroup.children[2].rotation.z -= dt * (0.16 + mid * 0.3);

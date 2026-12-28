@@ -26,6 +26,7 @@ from dijay.api.jobs import JobManager
 from dijay.models import utc_now
 from dijay.api.routes import (
     StageHub,
+    builtin_samples_router,
     export_router,
     gpu_jobs_router,
     plan_router,
@@ -287,6 +288,7 @@ def create_app(
     app.include_router(plan_router)
     app.include_router(previews_router)
     app.include_router(samples_router)
+    app.include_router(builtin_samples_router)
     app.include_router(stage_router)
     app.include_router(export_router)
 

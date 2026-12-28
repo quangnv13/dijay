@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 
+import numpy as np
+import soundfile as sf
 from fastapi.testclient import TestClient
 
 from dijay.api.server import create_app
@@ -145,3 +148,65 @@ def test_stage_websocket_realtime_sync_global_and_project(tmp_path: Path) -> Non
         deck_got = ws_deck.receive_json()
         assert deck_got["type"] == "stage_state"
         assert deck_got["config"]["style"] == "emblem_wings"
+
+
+def test_stage_preanalyzed_envelope_separates_bass_kicks_from_mid(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    p_res = client.post("/api/projects", json={"project_name": "env_test"})
+    assert p_res.status_code == 201
+
+    exports_dir = tmp_path / "env_test" / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+
+    # 4 seconds at 44100 Hz:
+    # 0.0s - 2.0s: 4 strong 60 Hz club bass kicks (0.25s, 0.75s, 1.25s, 1.75s)
+    # 2.0s - 4.0s: 800 Hz mid-only synth pulses (zero sub-bass)
+    sr = 44100
+    n = sr * 4
+    t = np.arange(n, dtype=np.float32) / sr
+    sig = np.zeros(n, dtype=np.float32)
+
+    for kick_t in (0.25, 0.75, 1.25, 1.75):
+        dt = t - kick_t
+        mask = (dt >= 0.0) & (dt < 0.14)
+        env = np.exp(-dt[mask] * 28.0)
+        sig[mask] += 0.9 * env * np.sin(2.0 * np.pi * 60.0 * dt[mask])
+
+    for mid_t in (2.25, 2.75, 3.25, 3.75):
+        dt = t - mid_t
+        mask = (dt >= 0.0) & (dt < 0.18)
+        env = np.exp(-dt[mask] * 18.0)
+        sig[mask] += 0.85 * env * np.sin(2.0 * np.pi * 800.0 * dt[mask])
+
+    stereo = np.stack([sig, sig], axis=1)
+    sf.write(str(exports_dir / "set_final_pa.wav"), stereo, sr, subtype="PCM_16")
+
+    # First call computes & caches
+    res1 = client.get("/api/projects/env_test/stage/envelope")
+    assert res1.status_code == 200
+    assert res1.headers["x-stage-envelope-cache"] == "miss"
+    raw = res1.content
+    magic, version, fps, frame_count, duration_ms = struct.unpack("<4sHHII", raw[:16])
+    assert magic == b"DJEV"
+    assert version == 1
+    assert fps == 60
+    assert frame_count == 240
+    assert abs(duration_ms - 4000) <= 20
+    assert len(raw) == 16 + frame_count * 4
+
+    frames = np.frombuffer(raw[16:], dtype=np.uint8).reshape(frame_count, 4)
+    bass_part = frames[:120]   # 0..2s
+    mid_part = frames[120:]    # 2..4s
+
+    # Kicks detected cleanly in 0..2s, ZERO false kicks in 800 Hz mid-only 2..4s
+    assert int(np.sum(bass_part[:, 3] == 255)) >= 3
+    assert int(np.sum(mid_part[:, 3] == 255)) == 0
+    assert float(np.max(bass_part[:, 0])) >= 200
+    assert float(np.max(mid_part[:, 1])) >= 200
+    assert float(np.mean(mid_part[:, 0])) < 20
+
+    # Second call hits disk cache
+    res2 = client.get("/api/projects/env_test/stage/envelope")
+    assert res2.status_code == 200
+    assert res2.headers["x-stage-envelope-cache"] == "hit"
+    assert res2.content == raw

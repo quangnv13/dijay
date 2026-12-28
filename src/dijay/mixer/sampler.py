@@ -30,6 +30,94 @@ BUILT_IN_SAMPLER_SOUNDS: tuple[SamplerSoundType, ...] = (
     SamplerSoundType.HYPE_MC,
 )
 
+BUILTIN_SAMPLES_DIR: Path = Path(__file__).resolve().parent.parent / "assets" / "samples"
+
+BUILTIN_PRESET_WAVS: dict[SamplerSoundType, str] = {
+    SamplerSoundType.VOCAL_DROP: "vocal_are_you_ready.wav",
+    SamplerSoundType.HYPE_MC: "mc_hey_to_len.wav",
+    SamplerSoundType.SIREN: "siren_riser_keo4.wav",
+    SamplerSoundType.DUB_SIREN: "fx_jet_sweep_riu3.wav",
+    SamplerSoundType.POLICE_SIREN: "siren_wind_whistle.wav",
+    SamplerSoundType.LASER_ZAP: "fx_sword_unsheathe.wav",
+}
+
+_BUILTIN_PRESET_VARIANTS: dict[tuple[SamplerSoundType, str], str] = {
+    (SamplerSoundType.HYPE_MC, "short"): "vocal_hey_short.wav",
+    (SamplerSoundType.HYPE_MC, "hey"): "vocal_hey_short.wav",
+    (SamplerSoundType.SIREN, "buildup"): "fx_club_buildup_keogio.wav",
+    (SamplerSoundType.DUB_SIREN, "buildup"): "fx_club_buildup_keogio.wav",
+}
+
+_TAIL_TRIM_PRESETS: frozenset[SamplerSoundType] = frozenset(
+    {
+        SamplerSoundType.SIREN,
+        SamplerSoundType.DUB_SIREN,
+        SamplerSoundType.POLICE_SIREN,
+    }
+)
+
+
+def list_builtin_sample_files() -> list[Path]:
+    """Return all built-in studio `.wav` sample files shipped with dijay."""
+    if not BUILTIN_SAMPLES_DIR.is_dir():
+        return []
+    return sorted(
+        (p for p in BUILTIN_SAMPLES_DIR.iterdir() if p.is_file() and p.suffix.lower() == ".wav"),
+        key=lambda p: p.name.lower(),
+    )
+
+
+def get_builtin_sample_path(
+    sound: SamplerSoundType,
+    params: Mapping[str, Any] | None = None,
+) -> Path | None:
+    """Resolve the built-in real `.wav` sample backing a `SamplerSoundType` preset, if present."""
+    p = params or {}
+    variant = str(p.get("variant", "")).strip().lower()
+    fname = _BUILTIN_PRESET_VARIANTS.get((sound, variant)) or BUILTIN_PRESET_WAVS.get(sound)
+    if not fname:
+        return None
+    cand = (BUILTIN_SAMPLES_DIR / fname).resolve()
+    if cand.is_file() and cand.is_relative_to(BUILTIN_SAMPLES_DIR.resolve()):
+        return cand
+    return None
+
+
+def load_builtin_preset_sample(
+    sound: SamplerSoundType,
+    *,
+    sr: int = DEFAULT_SR,
+    bpm: float = 136.0,
+    duration_beats: float | None = None,
+    params: Mapping[str, Any] | None = None,
+    micro_fade_ms: float = 10.0,
+) -> np.ndarray | None:
+    """
+    Load the built-in real `.wav` sample for `sound` if available, honoring optional
+    `duration_beats` trimming with click-free cosine micro-fades and `-3.0 dBFS` headroom.
+    Returns `None` when the preset uses DSP synthesis fallback.
+    """
+    path = get_builtin_sample_path(sound, params=params)
+    if path is None:
+        return None
+
+    buf = load_custom_wav_sample(
+        path,
+        sr=sr,
+        allowed_dirs=(BUILTIN_SAMPLES_DIR,),
+        micro_fade_ms=micro_fade_ms,
+    )
+    if duration_beats is not None and float(duration_beats) > 0.0:
+        beat_sec = 60.0 / max(1.0, float(bpm))
+        target_n = max(64, int(round(float(duration_beats) * beat_sec * sr)))
+        if buf.shape[1] > target_n:
+            if sound in _TAIL_TRIM_PRESETS:
+                buf = np.ascontiguousarray(buf[:, -target_n:], dtype=np.float32)
+            else:
+                buf = np.ascontiguousarray(buf[:, :target_n], dtype=np.float32)
+            buf = _norm_to_minus3db(buf, sr=sr, micro_fade_ms=max(micro_fade_ms, 12.0))
+    return buf
+
 
 def validate_sample_wav_path(
     wav_path: str | Path,
@@ -358,10 +446,25 @@ def synthesize_sampler_sound(
     params: Mapping[str, Any] | None = None,
     seed: int = 2025,
 ) -> np.ndarray:
-    """Synthesize any of the 9 built-in DJ sampler presets as `(2, N)` float32 at `-3.0 dBFS`."""
+    """
+    Render any of the 9 built-in DJ sampler presets as `(2, N)` float32 at `-3.0 dBFS`.
+    Uses real built-in `.wav` samples from `src/dijay/assets/samples/` when available,
+    falling back to deterministic DSP synthesis otherwise (or when `params["use_dsp_fallback"]` is truthy).
+    """
     if sound == SamplerSoundType.CUSTOM_WAV:
         raise ValueError("SamplerSoundType.CUSTOM_WAV requires a wav_path and cannot be synthesized")
     p = dict(params or {})
+
+    if not p.get("use_dsp_fallback"):
+        real_buf = load_builtin_preset_sample(
+            sound,
+            sr=sr,
+            bpm=bpm,
+            duration_beats=duration_beats,
+            params=p,
+        )
+        if real_buf is not None:
+            return real_buf
 
     if sound in (SamplerSoundType.AIRHORN, SamplerSoundType.REGGAE_HORN):
         return _synth_airhorn(sr, bpm, duration_beats, p, is_reggae=(sound == SamplerSoundType.REGGAE_HORN))

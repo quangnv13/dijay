@@ -7,7 +7,8 @@ import type { LiveTimelineTrack } from '../../types/dijay';
 interface Props {
   deckState: LiveDeckState;
   timeline: LiveTimelineTrack[];
-  onTriggerPad: (key: FxPadKey) => void;
+  onPressPad: (key: FxPadKey) => void;
+  onReleasePad: (key: FxPadKey) => void;
   onJumpToTrack: (sec: number) => void;
 }
 
@@ -45,16 +46,17 @@ const EXT_COLORS: Record<ExtendedFxRuntime['color'], { idle: string; lit: string
 export const ProFxQueueWing: React.FC<Props> = ({
   deckState,
   timeline,
-  onTriggerPad,
+  onPressPad,
+  onReleasePad,
   onJumpToTrack,
 }) => {
   const { t } = useI18n();
 
   return (
-    <div className="flex min-h-0 flex-col justify-between gap-2.5 overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-3 shadow-2xl backdrop-blur-md">
+    <div className="flex min-h-0 flex-col justify-between gap-2 overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-2.5 shadow-2xl backdrop-blur-md">
       {/* Top Half: Dedicated Extended FX Rack (R1 / R2 / R4) */}
       <div>
-        <div className="mb-2 flex items-center justify-between gap-1.5 border-b border-zinc-800/80 pb-1.5">
+        <div className="mb-1.5 flex items-center justify-between gap-1.5 border-b border-zinc-800/80 pb-1">
           <div className="flex items-center gap-1.5 min-w-0">
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-fuchsia-400" />
             <span className="truncate text-[10px] font-black tracking-widest text-zinc-200">
@@ -73,7 +75,13 @@ export const ProFxQueueWing: React.FC<Props> = ({
               <button
                 key={unit.key}
                 type="button"
-                onClick={() => onTriggerPad(unit.padKey)}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  onPressPad(unit.padKey);
+                }}
+                onPointerUp={() => onReleasePad(unit.padKey)}
+                onPointerLeave={() => onReleasePad(unit.padKey)}
+                onPointerCancel={() => onReleasePad(unit.padKey)}
                 className={`relative flex flex-col items-start justify-between rounded-lg border px-2 py-1.5 text-left transition-all active:scale-95 ${
                   unit.active
                     ? palette.lit

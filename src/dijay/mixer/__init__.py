@@ -45,6 +45,11 @@ from dijay.mixer.fx import (
 )
 from dijay.mixer.sampler import (
     BUILT_IN_SAMPLER_SOUNDS,
+    BUILTIN_PRESET_WAVS,
+    BUILTIN_SAMPLES_DIR,
+    get_builtin_sample_path,
+    list_builtin_sample_files,
+    load_builtin_preset_sample,
     load_custom_wav_sample,
     mix_sampler_events_into_buffer,
     render_sampler_event,
@@ -89,7 +94,12 @@ from dijay.mixer.transitions import (
 )
 
 __all__ = [
+    "BUILTIN_PRESET_WAVS",
+    "BUILTIN_SAMPLES_DIR",
     "BUILT_IN_SAMPLER_SOUNDS",
+    "get_builtin_sample_path",
+    "list_builtin_sample_files",
+    "load_builtin_preset_sample",
     "MAX_STRETCH_PCT",
     "WARN_STRETCH_PCT",
     "FullMixResult",

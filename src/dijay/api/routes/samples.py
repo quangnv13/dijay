@@ -14,8 +14,10 @@ from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFil
 
 from dijay.api.deps import resolve_project, resolve_safe_child, validate_safe_segment
 from dijay.api.streaming import stream_file_with_range
+from dijay.mixer.sampler import BUILTIN_SAMPLES_DIR, list_builtin_sample_files
 
 router = APIRouter(prefix="/api/projects/{project_name}/samples", tags=["samples"])
+builtin_samples_router = APIRouter(prefix="/api/builtin-samples", tags=["samples"])
 
 
 def _sample_metadata(encoded_proj: str, wav_path: Path) -> dict[str, Any]:
@@ -159,3 +161,45 @@ def delete_sample(
         raise HTTPException(status_code=404, detail=f"Sample '{filename}' not found")
     target.unlink()
     return {"deleted": True, "filename": target.name}
+
+
+@builtin_samples_router.get("")
+def list_builtin_samples() -> dict[str, Any]:
+    """List built-in studio `.wav` samples shipped with dijay for Live Deck performance."""
+    items: list[dict[str, Any]] = []
+    for p in list_builtin_sample_files():
+        encoded_fname = quote(p.name, safe="")
+        info_sr: int | None = None
+        info_channels: int | None = None
+        info_duration: float | None = None
+        try:
+            info = sf.info(str(p))
+            info_sr = int(info.samplerate)
+            info_channels = int(info.channels)
+            info_duration = round(float(info.duration), 4)
+        except Exception:
+            pass
+        items.append(
+            {
+                "filename": p.name,
+                "size_bytes": p.stat().st_size,
+                "sample_rate_hz": info_sr,
+                "channels": info_channels,
+                "duration_sec": info_duration,
+                "audio_url": f"/api/builtin-samples/{encoded_fname}/audio",
+            }
+        )
+    return {"samples": items}
+
+
+@builtin_samples_router.get("/{filename}/audio")
+def stream_builtin_sample_audio(
+    request: Request,
+    filename: str,
+    download: bool = False,
+) -> Response:
+    """Stream a built-in `.wav` sample with HTTP Range support."""
+    target = resolve_safe_child(BUILTIN_SAMPLES_DIR, filename, label="filename")
+    if target.suffix.lower() != ".wav" or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Built-in sample '{filename}' not found")
+    return stream_file_with_range(request, target, media_type="audio/wav", download=download)

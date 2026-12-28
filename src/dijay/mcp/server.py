@@ -710,16 +710,16 @@ _FX_OVERLAY_CATALOG: list[dict[str, Any]] = [
 ]
 
 _SAMPLER_CATALOG: list[dict[str, Any]] = [
-    {"id": SamplerSoundType.AIRHORN.value, "label": "Airhorn", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"pattern": "triple"}},
-    {"id": SamplerSoundType.REGGAE_HORN.value, "label": "Reggae Horn", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"pattern": "single"}},
-    {"id": SamplerSoundType.SIREN.value, "label": "Siren", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"lfo_hz": 5.5}},
-    {"id": SamplerSoundType.DUB_SIREN.value, "label": "Dub Siren", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"lfo_hz": 5.5}},
-    {"id": SamplerSoundType.POLICE_SIREN.value, "label": "Police Siren", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"cycle_beats": 1.5}},
-    {"id": SamplerSoundType.LASER_ZAP.value, "label": "Laser Zap", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"zap_sec": 0.28}},
-    {"id": SamplerSoundType.REVERSE_CYMBAL_CRASH.value, "label": "Reverse Cymbal + Crash", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"pre_beats": 3.0, "crash_beats": 2.0}},
-    {"id": SamplerSoundType.VOCAL_DROP.value, "label": "Vocal Drop", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {}},
-    {"id": SamplerSoundType.HYPE_MC.value, "label": "Hype MC", "built_in_dsp": True, "requires_wav_path": False, "supports_wav_override": True, "default_params": {}},
-    {"id": SamplerSoundType.CUSTOM_WAV.value, "label": "Custom .WAV", "built_in_dsp": False, "requires_wav_path": True, "supports_wav_override": True, "default_params": {}},
+    {"id": SamplerSoundType.AIRHORN.value, "label": "Airhorn", "built_in_dsp": True, "builtin_wav": None, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"pattern": "triple"}},
+    {"id": SamplerSoundType.REGGAE_HORN.value, "label": "Reggae Horn", "built_in_dsp": True, "builtin_wav": None, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"pattern": "single"}},
+    {"id": SamplerSoundType.SIREN.value, "label": "Siren (Kéo 4 WAV)", "built_in_dsp": False, "builtin_wav": "siren_riser_keo4.wav", "requires_wav_path": False, "supports_wav_override": True, "default_params": {"variant": "default"}},
+    {"id": SamplerSoundType.DUB_SIREN.value, "label": "Dub Siren (Jet Sweep WAV)", "built_in_dsp": False, "builtin_wav": "fx_jet_sweep_riu3.wav", "requires_wav_path": False, "supports_wav_override": True, "default_params": {"variant": "default"}},
+    {"id": SamplerSoundType.POLICE_SIREN.value, "label": "Police Siren (Wind Whistle WAV)", "built_in_dsp": False, "builtin_wav": "siren_wind_whistle.wav", "requires_wav_path": False, "supports_wav_override": True, "default_params": {}},
+    {"id": SamplerSoundType.LASER_ZAP.value, "label": "Sword Slash / Laser (WAV)", "built_in_dsp": False, "builtin_wav": "fx_sword_unsheathe.wav", "requires_wav_path": False, "supports_wav_override": True, "default_params": {}},
+    {"id": SamplerSoundType.REVERSE_CYMBAL_CRASH.value, "label": "Reverse Cymbal + Crash", "built_in_dsp": True, "builtin_wav": None, "requires_wav_path": False, "supports_wav_override": True, "default_params": {"pre_beats": 3.0, "crash_beats": 2.0}},
+    {"id": SamplerSoundType.VOCAL_DROP.value, "label": "Vocal Drop (Are You Ready WAV)", "built_in_dsp": False, "builtin_wav": "vocal_are_you_ready.wav", "requires_wav_path": False, "supports_wav_override": True, "default_params": {}},
+    {"id": SamplerSoundType.HYPE_MC.value, "label": "Hype MC (Hey To Lên WAV)", "built_in_dsp": False, "builtin_wav": "mc_hey_to_len.wav", "requires_wav_path": False, "supports_wav_override": True, "default_params": {"variant": "default"}},
+    {"id": SamplerSoundType.CUSTOM_WAV.value, "label": "Custom .WAV", "built_in_dsp": False, "builtin_wav": None, "requires_wav_path": True, "supports_wav_override": True, "default_params": {}},
 ]
 
 

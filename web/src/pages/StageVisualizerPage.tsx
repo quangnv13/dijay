@@ -164,6 +164,7 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
           logoPlacement: next.logoPlacement,
           blackout: next.blackout,
           showCalibration: next.showCalibration,
+          syncOffsetMs: next.syncOffsetMs,
         },
       });
       if (saveTimerRef.current !== null) {
@@ -223,6 +224,7 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
             activeTrackTitle: frame.activeTrackTitle || '',
             camelot: frame.camelot || null,
             burstSignal: (frame.burstSignal || 0) + localBurstRef.current,
+            preAnalyzed: Boolean(frame.preAnalyzed),
             bins,
           },
         };
@@ -301,7 +303,7 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
         const src = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 1024;
-        analyser.smoothingTimeConstant = 0.76;
+        analyser.smoothingTimeConstant = 0.28;
         src.connect(analyser);
 
         micStreamRef.current = stream;

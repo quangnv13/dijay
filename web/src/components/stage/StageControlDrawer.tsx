@@ -267,6 +267,40 @@ export const StageControlDrawer: React.FC<Props> = ({
               </button>
             ))}
           </div>
+          {config.audioSource === 'sync' && (
+            <div className="space-y-1 rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-2">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="font-bold text-zinc-300">{t('stage.syncOffsetLabel')}</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono text-cyan-300">
+                    {config.syncOffsetMs >= 0 ? `+${config.syncOffsetMs}` : config.syncOffsetMs} ms
+                  </span>
+                  {config.syncOffsetMs !== 35 && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateConfig({ syncOffsetMs: 35 })}
+                      className="rounded border border-zinc-700 px-1 py-0.2 text-[9px] text-zinc-400 hover:text-zinc-100"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={-150}
+                max={150}
+                step={5}
+                value={config.syncOffsetMs}
+                onChange={(e) => onUpdateConfig({ syncOffsetMs: Number(e.target.value) })}
+                className="w-full accent-cyan-400"
+              />
+              <div className="flex justify-between text-[9px] text-zinc-500">
+                <span>{t('stage.syncOffsetLate')}</span>
+                <span>{t('stage.syncOffsetEarly')}</span>
+              </div>
+            </div>
+          )}
           {config.audioSource === 'mic' && (
             <div className="text-[10px] text-zinc-400">
               {micError ? (

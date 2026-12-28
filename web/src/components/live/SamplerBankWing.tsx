@@ -5,7 +5,9 @@ import type { LiveDeckState, SamplerPadKey, SamplerPadRuntime } from '../../live
 
 interface Props {
   deckState: LiveDeckState;
-  onTriggerSampler: (key: SamplerPadKey) => void;
+  liveJamEnabled?: boolean;
+  onPressSampler: (key: SamplerPadKey) => void;
+  onReleaseSampler: (key: SamplerPadKey) => void;
 }
 
 const SAMPLER_COLORS: Record<SamplerPadRuntime['color'], { idle: string; lit: string }> = {
@@ -43,7 +45,12 @@ const SAMPLER_COLORS: Record<SamplerPadRuntime['color'], { idle: string; lit: st
   },
 };
 
-export const SamplerBankWing: React.FC<Props> = ({ deckState, onTriggerSampler }) => {
+export const SamplerBankWing: React.FC<Props> = ({
+  deckState,
+  liveJamEnabled = false,
+  onPressSampler,
+  onReleaseSampler,
+}) => {
   const { t } = useI18n();
   const activeCamelot =
     deckState.deckA.levelWeight >= deckState.deckB.levelWeight
@@ -51,17 +58,25 @@ export const SamplerBankWing: React.FC<Props> = ({ deckState, onTriggerSampler }
       : deckState.deckB.track?.camelot;
 
   return (
-    <div className="flex flex-col justify-between gap-2.5 rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-3 shadow-2xl backdrop-blur-md">
+    <div className="flex min-h-0 flex-col justify-between gap-2 overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-2.5 shadow-2xl backdrop-blur-md">
       {/* Header */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-zinc-800/80 pb-2">
+      <div className="flex items-center justify-between gap-1.5 border-b border-zinc-800/80 pb-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
           <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           <span className="truncate text-[10px] font-black tracking-widest text-zinc-200">
             {t('live.samplerBankTitle')}
           </span>
         </div>
-        <span className="shrink-0 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-300">
-          {deckState.nextSamplerInSec !== null && deckState.nextSamplerInSec <= 15
+        <span
+          className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+            liveJamEnabled
+              ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+              : 'border-amber-500/30 bg-amber-500/15 text-amber-300'
+          }`}
+        >
+          {liveJamEnabled
+            ? 'LIVE AUDIO'
+            : deckState.nextSamplerInSec !== null && deckState.nextSamplerInSec <= 15
             ? t('live.samplerNextIn', { sec: String(Math.ceil(deckState.nextSamplerInSec)) })
             : deckState.totalSamplerHits > 0
             ? t('live.samplerHitsCount', { count: deckState.totalSamplerHits })
@@ -70,16 +85,22 @@ export const SamplerBankWing: React.FC<Props> = ({ deckState, onTriggerSampler }
       </div>
 
       {/* 8 One-Shot RGB Sampler Pads (2x4 grid) */}
-      <div className="grid flex-1 grid-cols-2 gap-1.5">
+      <div className="grid min-h-0 flex-1 grid-cols-2 gap-1.5">
         {deckState.samplerPads.map((pad) => {
           const palette = SAMPLER_COLORS[pad.color];
           return (
             <button
               key={pad.key}
               type="button"
-              onClick={() => onTriggerSampler(pad.key)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                onPressSampler(pad.key);
+              }}
+              onPointerUp={() => onReleaseSampler(pad.key)}
+              onPointerLeave={() => onReleaseSampler(pad.key)}
+              onPointerCancel={() => onReleaseSampler(pad.key)}
               title={t('live.padHotkeyTitle', { label: pad.label, hotkey: pad.hotkey })}
-              className={`relative flex flex-col items-center justify-center rounded-xl border px-1.5 py-2.5 text-center transition-all duration-100 active:scale-95 ${
+              className={`relative flex flex-col items-center justify-center rounded-xl border px-1.5 py-1.5 text-center transition-all duration-100 active:scale-95 ${
                 pad.active
                   ? palette.lit
                   : pad.upcoming
@@ -102,7 +123,7 @@ export const SamplerBankWing: React.FC<Props> = ({ deckState, onTriggerSampler }
       </div>
 
       {/* Bottom Master Beat / Bar / Key Sync Strip */}
-      <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-2">
+      <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-1.5">
         <div className="flex items-center justify-between text-[9px] font-mono">
           <span className="inline-flex items-center gap-1 font-bold text-zinc-400">
             <Radio className="h-3 w-3 text-cyan-400" />
@@ -110,8 +131,8 @@ export const SamplerBankWing: React.FC<Props> = ({ deckState, onTriggerSampler }
           </span>
           <span className="font-black text-cyan-300">{activeCamelot || '--'}</span>
         </div>
-        <div className="mt-1 truncate text-[9px] text-zinc-500">
-          {t('live.samplerManualHint')}
+        <div className="mt-0.5 truncate text-[9px] text-zinc-500">
+          {liveJamEnabled ? t('live.samplerLiveAudioHint') : t('live.samplerManualHint')}
         </div>
       </div>
     </div>

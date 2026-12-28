@@ -153,14 +153,14 @@ export const SAMPLER_PAD_DEFS: Array<{
   hotkey: string;
   color: SamplerPadRuntime['color'];
 }> = [
-  { key: 'airhorn', label: 'AIRHORN', shortLabel: 'AIRHORN', hotkey: 'Q', color: 'amber' },
-  { key: 'reggae_horn', label: 'REGGAE HORN', shortLabel: 'REGGAE', hotkey: 'W', color: 'orange' },
-  { key: 'siren', label: 'CLUB SIREN', shortLabel: 'SIREN', hotkey: 'E', color: 'rose' },
-  { key: 'dub_siren', label: 'DUB SIREN', shortLabel: 'DUB SIREN', hotkey: 'R', color: 'fuchsia' },
-  { key: 'laser_zap', label: 'LASER ZAP', shortLabel: 'LASER', hotkey: 'T', color: 'cyan' },
-  { key: 'reverse_cymbal_crash', label: 'REV CYMBAL', shortLabel: 'CYMBAL', hotkey: 'Y', color: 'emerald' },
-  { key: 'vocal_drop', label: 'VOCAL / MC', shortLabel: 'HYPE MC', hotkey: 'U', color: 'violet' },
-  { key: 'custom_wav', label: 'CUSTOM WAV', shortLabel: 'CUSTOM', hotkey: 'I', color: 'sky' },
+  { key: 'airhorn', label: 'AIRHORN (TRIPLE)', shortLabel: 'AIRHORN', hotkey: 'Q', color: 'amber' },
+  { key: 'reggae_horn', label: 'CROWD HEY! (WAV)', shortLabel: 'HEY!', hotkey: 'W', color: 'orange' },
+  { key: 'siren', label: 'SIREN KÉO 4 (WAV)', shortLabel: 'KÉO 4', hotkey: 'E', color: 'rose' },
+  { key: 'dub_siren', label: 'JET SWEEP RÌU 3 (WAV)', shortLabel: 'JET SWEEP', hotkey: 'R', color: 'fuchsia' },
+  { key: 'laser_zap', label: 'SWORD SLASH / RÚT KIẾM (WAV)', shortLabel: 'RÚT KIẾM', hotkey: 'T', color: 'cyan' },
+  { key: 'reverse_cymbal_crash', label: 'WIND WHISTLE / GIÓ RÍT (WAV)', shortLabel: 'GIÓ RÍT', hotkey: 'Y', color: 'emerald' },
+  { key: 'vocal_drop', label: 'ARE YOU READY?! (WAV)', shortLabel: 'ARE U RDY', hotkey: 'U', color: 'violet' },
+  { key: 'custom_wav', label: 'HEY TO LÊN NÀO! (WAV)', shortLabel: 'HEY TO LÊN', hotkey: 'I', color: 'sky' },
 ];
 
 export const EXTENDED_FX_DEFS: Array<{

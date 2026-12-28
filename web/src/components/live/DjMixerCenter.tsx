@@ -14,7 +14,8 @@ import type { AudioMetrics } from './AudioVisualizerCanvas';
 interface Props {
   deckState: LiveDeckState;
   metricsRef: React.MutableRefObject<AudioMetrics>;
-  onTriggerPad: (key: FxPadKey) => void;
+  onPressPad: (key: FxPadKey) => void;
+  onReleasePad: (key: FxPadKey) => void;
 }
 
 function formatCountdown(sec: number | null): string {
@@ -140,7 +141,8 @@ const PAD_COLOR_MAP: Record<FxPadRuntime['color'], { idle: string; lit: string }
 export const DjMixerCenter: React.FC<Props> = ({
   deckState,
   metricsRef,
-  onTriggerPad,
+  onPressPad,
+  onReleasePad,
 }) => {
   const { t } = useI18n();
   const vuARefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -221,7 +223,7 @@ export const DjMixerCenter: React.FC<Props> = ({
   }
 
   return (
-    <div className="flex flex-col justify-between gap-3 rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-3.5 shadow-2xl backdrop-blur-md">
+    <div className="flex min-h-0 flex-col justify-between gap-2 overflow-hidden rounded-2xl border border-zinc-800/90 bg-zinc-950/90 p-2.5 shadow-2xl backdrop-blur-md">
       {/* Top OLED Telemetry Strip */}
       <div
         className={`rounded-xl border px-3 py-2 transition-colors ${
@@ -293,11 +295,11 @@ export const DjMixerCenter: React.FC<Props> = ({
       </div>
 
       {/* 2-Channel Mixer Strip: EQ Knobs + Stereo VU Meters + Channel Faders */}
-      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-900/45 p-2.5">
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 rounded-xl border border-zinc-800/80 bg-zinc-900/45 p-2">
         {/* Channel A EQ + Filter */}
-        <div className="flex flex-col items-center gap-2">
+        <div className="flex flex-col items-center gap-1.5">
           <div className="text-[10px] font-black tracking-widest text-cyan-400">CH 1</div>
-          <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
+          <div className="grid grid-cols-2 gap-x-2 gap-y-1">
             <RotaryKnob label="HI" value={deckState.deckA.eq.hi} accent="cyan" />
             <RotaryKnob label="MID" value={deckState.deckA.eq.mid} accent="cyan" />
             <RotaryKnob label="LOW" value={deckState.deckA.eq.low} accent="cyan" />
@@ -306,10 +308,10 @@ export const DjMixerCenter: React.FC<Props> = ({
         </div>
 
         {/* Center Stereo VU Meters + Vertical Channel Faders */}
-        <div className="flex items-end gap-2.5 px-1">
+        <div className="flex items-end gap-2 px-1">
           {/* CH A Vertical Fader */}
           <div className="flex flex-col items-center gap-1">
-            <div className="relative h-24 w-5 rounded-md border border-zinc-800 bg-zinc-950/90">
+            <div className="relative h-20 w-5 rounded-md border border-zinc-800 bg-zinc-950/90">
               <div className="absolute inset-y-2 left-1/2 w-0.5 -translate-x-1/2 bg-zinc-700" />
               <div
                 className={`absolute left-0.5 right-0.5 h-3.5 rounded-sm border border-cyan-400/70 bg-gradient-to-b from-zinc-200 to-zinc-400 shadow transition-[bottom] ${
@@ -349,7 +351,7 @@ export const DjMixerCenter: React.FC<Props> = ({
 
           {/* CH B Vertical Fader */}
           <div className="flex flex-col items-center gap-1">
-            <div className="relative h-24 w-5 rounded-md border border-zinc-800 bg-zinc-950/90">
+            <div className="relative h-20 w-5 rounded-md border border-zinc-800 bg-zinc-950/90">
               <div className="absolute inset-y-2 left-1/2 w-0.5 -translate-x-1/2 bg-zinc-700" />
               <div
                 className={`absolute left-0.5 right-0.5 h-3.5 rounded-sm border border-fuchsia-400/70 bg-gradient-to-b from-zinc-200 to-zinc-400 shadow transition-[bottom] ${
@@ -363,9 +365,9 @@ export const DjMixerCenter: React.FC<Props> = ({
         </div>
 
         {/* Channel B EQ + Filter */}
-        <div className="flex flex-col items-center gap-2">
+        <div className="flex flex-col items-center gap-1.5">
           <div className="text-[10px] font-black tracking-widest text-fuchsia-400">CH 2</div>
-          <div className="grid grid-cols-2 gap-x-2.5 gap-y-1.5">
+          <div className="grid grid-cols-2 gap-x-2 gap-y-1">
             <RotaryKnob label="HI" value={deckState.deckB.eq.hi} accent="fuchsia" />
             <RotaryKnob label="MID" value={deckState.deckB.eq.mid} accent="fuchsia" />
             <RotaryKnob label="LOW" value={deckState.deckB.eq.low} accent="fuchsia" />
@@ -383,9 +385,15 @@ export const DjMixerCenter: React.FC<Props> = ({
             <button
               key={pad.key}
               type="button"
-              onClick={() => onTriggerPad(pad.key)}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                onPressPad(pad.key);
+              }}
+              onPointerUp={() => onReleasePad(pad.key)}
+              onPointerLeave={() => onReleasePad(pad.key)}
+              onPointerCancel={() => onReleasePad(pad.key)}
               title={t('live.padHotkeyTitle', { label: pad.label, hotkey: pad.hotkey })}
-              className={`relative flex flex-col items-center justify-center rounded-lg border px-1.5 py-2 text-center transition-all duration-100 active:scale-95 ${
+              className={`relative flex flex-col items-center justify-center rounded-lg border px-1 py-1.5 text-center transition-all duration-100 active:scale-95 ${
                 pad.active
                   ? palette.lit
                   : isUpcoming

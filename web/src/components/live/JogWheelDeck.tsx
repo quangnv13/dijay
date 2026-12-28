@@ -90,7 +90,7 @@ export const JogWheelDeck: React.FC<Props> = ({
 
   return (
     <div
-      className={`relative flex flex-col justify-between rounded-2xl border bg-zinc-950/90 p-3.5 shadow-2xl backdrop-blur-md transition-colors ${
+      className={`relative flex min-h-0 flex-col justify-between rounded-2xl border bg-zinc-950/90 p-2.5 xl:p-3 shadow-2xl backdrop-blur-md transition-colors ${
         deckState.isOnAir ? accentBorder : 'border-zinc-800/90'
       }`}
     >
@@ -128,8 +128,8 @@ export const JogWheelDeck: React.FC<Props> = ({
       </div>
 
       {/* Center Spinning Jog Wheel */}
-      <div className="my-3 flex items-center justify-center">
-        <div className="relative flex h-52 w-52 sm:h-56 sm:w-56 xl:h-60 xl:w-60 items-center justify-center">
+      <div className="my-1.5 flex min-h-0 flex-1 items-center justify-center">
+        <div className="relative flex h-40 w-40 sm:h-44 sm:w-44 xl:h-48 xl:w-48 2xl:h-56 2xl:w-56 items-center justify-center">
           {/* Bass-reactive outer LED halo */}
           <div
             ref={haloRef}

@@ -85,6 +85,7 @@ export interface StageConfig {
   blackout: boolean;
   audioSource: StageAudioSource;
   demoBpm: number;
+  syncOffsetMs: number; // -150 .. +150 ms lookahead/delay compensation for LED/PA sync
 }
 
 export interface StageConfigResponse {
@@ -115,6 +116,7 @@ export interface StageTelemetryFrame {
   activeTrackTitle: string;
   camelot: string | null;
   burstSignal: number;
+  preAnalyzed?: boolean;
   bins: number[]; // 64 normalized bins 0..255
 }
 
@@ -207,6 +209,7 @@ export const DEFAULT_STAGE_CONFIG: StageConfig = {
   blackout: false,
   audioSource: 'sync',
   demoBpm: 136,
+  syncOffsetMs: 35,
 };
 
 export const STAGE_STYLE_LIST: Array<{

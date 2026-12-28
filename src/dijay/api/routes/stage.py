@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import numpy as np
+import soundfile as sf
 from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, WebSocket, status
 from fastapi.responses import FileResponse
+from scipy.signal import butter, sosfiltfilt
 
 from dijay.api.deps import get_api_settings, resolve_project, resolve_safe_child, validate_safe_segment
 
@@ -60,7 +64,18 @@ DEFAULT_STAGE_CONFIG: dict[str, Any] = {
     "blackout": False,
     "audioSource": "sync",
     "demoBpm": 136,
+    "syncOffsetMs": 35,
 }
+
+ENVELOPE_VERSION = 1
+ENVELOPE_FPS = 60
+_ENVELOPE_AUDIO_CANDIDATES = (
+    "set_final_pa.wav",
+    "set_final_youtube.wav",
+    "set_final_archive.flac",
+    "mix_unmastered_f32.wav",
+    "set_final.mp3",
+)
 
 
 @dataclass
@@ -421,3 +436,173 @@ def get_project_stage_logo(request: Request, project_name: str) -> FileResponse:
 def delete_project_stage_logo(request: Request, project_name: str) -> Response:
     stage_dir, _canonical = _stage_dir_for_project(request, project_name)
     return _delete_logo(stage_dir)
+
+
+def _find_master_audio_for_envelope(exports_dir: Path) -> Path | None:
+    if not exports_dir.is_dir():
+        return None
+    for fname in _ENVELOPE_AUDIO_CANDIDATES:
+        cand = exports_dir / fname
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _compute_stage_envelope_bytes(audio_path: Path, fps: int = ENVELOPE_FPS) -> bytes:
+    """Compute zero-phase 60fps [sub_bass, mid, high, kick] uint8 envelope from rendered master audio."""
+    with sf.SoundFile(str(audio_path)) as f:
+        sr = int(f.samplerate)
+        total_frames = int(len(f))
+        if total_frames <= 0 or sr <= 0:
+            return struct.pack("<4sHHII", b"DJEV", ENVELOPE_VERSION, fps, 0, 0)
+
+        decim = 2 if sr >= 40000 else 1
+        work_sr = sr / decim
+        # Read in chunks to keep peak memory modest even for 60-minute sets
+        chunks: list[np.ndarray] = []
+        block_size = 262144
+        while True:
+            block = f.read(block_size, dtype="float32", always_2d=True)
+            if block.shape[0] == 0:
+                break
+            mono = block.mean(axis=1)
+            if decim > 1:
+                mono = mono[::decim]
+            chunks.append(mono)
+
+    if not chunks:
+        return struct.pack("<4sHHII", b"DJEV", ENVELOPE_VERSION, fps, 0, 0)
+
+    mono_audio = np.concatenate(chunks)
+    n_samples = int(mono_audio.shape[0])
+    duration_sec = n_samples / work_sr
+    n_frames = max(1, int(np.ceil(duration_sec * fps)))
+
+    nyq = work_sr * 0.5
+    # Zero-phase Butterworth bandpass filters (0 ms group delay!)
+    sos_bass = butter(4, [min(30.0, nyq * 0.2), min(105.0, nyq * 0.45)], btype="bandpass", fs=work_sr, output="sos")
+    sos_mid = butter(4, [min(220.0, nyq * 0.3), min(2400.0, nyq * 0.7)], btype="bandpass", fs=work_sr, output="sos")
+    hi_low = min(2600.0, nyq * 0.6)
+    hi_high = min(9800.0, nyq * 0.92)
+    sos_high = (
+        butter(4, [hi_low, hi_high], btype="bandpass", fs=work_sr, output="sos")
+        if hi_high > hi_low + 200.0
+        else None
+    )
+
+    pad_len = min(n_samples - 1, 60)
+    bass_sig = sosfiltfilt(sos_bass, mono_audio, padlen=pad_len) if n_samples > 32 else mono_audio
+    mid_sig = sosfiltfilt(sos_mid, mono_audio, padlen=pad_len) if n_samples > 32 else np.zeros_like(mono_audio)
+    high_sig = (
+        sosfiltfilt(sos_high, mono_audio, padlen=pad_len)
+        if (sos_high is not None and n_samples > 32)
+        else np.zeros_like(mono_audio)
+    )
+
+    def _frame_rms(sig: np.ndarray) -> np.ndarray:
+        sq = np.square(sig, dtype=np.float64)
+        cs = np.concatenate(([0.0], np.cumsum(sq)))
+        idx_start = np.floor(np.arange(n_frames, dtype=np.float64) * (work_sr / fps)).astype(np.int64)
+        idx_end = np.minimum(
+            n_samples,
+            np.ceil((np.arange(n_frames, dtype=np.float64) + 1.0) * (work_sr / fps)).astype(np.int64),
+        )
+        counts = np.maximum(1, idx_end - idx_start)
+        rms = np.sqrt(np.maximum(0.0, (cs[idx_end] - cs[idx_start]) / counts))
+        # Robust normalization so loud PA Club & quiet Streaming sets both use full 0..1 range
+        ref = float(np.percentile(rms, 98.5)) if rms.size > 16 else float(np.max(rms))
+        if ref < 1e-5:
+            return np.zeros(n_frames, dtype=np.float32)
+        return np.clip(rms / ref, 0.0, 1.0).astype(np.float32)
+
+    bass_env = _frame_rms(bass_sig)
+    mid_env = _frame_rms(mid_sig)
+    high_env = _frame_rms(high_sig)
+
+    # Zero-phase kick onset peak detector on strict 30-105 Hz Sub-Bass envelope
+    flux = np.maximum(0.0, np.diff(bass_env, prepend=bass_env[0]))
+    kick_u8 = np.zeros(n_frames, dtype=np.uint8)
+    min_gap = max(6, int(round(fps * 0.155)))  # ~155ms debounce (handles up to 190+ BPM cleanly)
+    last_kick = -min_gap
+    for i in range(n_frames):
+        if i - last_kick < min_gap:
+            continue
+        if bass_env[i] < 0.36 or flux[i] < 0.065:
+            continue
+        lo = max(0, i - 2)
+        hi = min(n_frames, i + 3)
+        if flux[i] >= float(np.max(flux[lo:hi])) - 1e-6:
+            kick_u8[i] = 255
+            last_kick = i
+
+    packed = np.empty((n_frames, 4), dtype=np.uint8)
+    packed[:, 0] = np.clip(np.round(bass_env * 255.0), 0, 255).astype(np.uint8)
+    packed[:, 1] = np.clip(np.round(mid_env * 255.0), 0, 255).astype(np.uint8)
+    packed[:, 2] = np.clip(np.round(high_env * 255.0), 0, 255).astype(np.uint8)
+    packed[:, 3] = kick_u8
+
+    duration_ms = int(round(duration_sec * 1000.0))
+    header = struct.pack("<4sHHII", b"DJEV", ENVELOPE_VERSION, fps, n_frames, duration_ms)
+    return header + packed.tobytes()
+
+
+@router.get("/api/projects/{project_name}/stage/envelope")
+async def get_project_stage_envelope(request: Request, project_name: str) -> Response:
+    """Return cached 60fps pre-analyzed zero-phase audio envelope for lookahead visual sync."""
+    _cfg, paths, _state = resolve_project(request, project_name)
+    audio_path = _find_master_audio_for_envelope(paths.exports_dir)
+    if audio_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Rendered master audio not found for stage envelope analysis",
+        )
+
+    st = audio_path.stat()
+    cache_dir = paths.cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = cache_dir / "stage_envelope.bin"
+    meta_path = cache_dir / "stage_envelope_meta.json"
+    expected_meta = {
+        "version": ENVELOPE_VERSION,
+        "fps": ENVELOPE_FPS,
+        "source_name": audio_path.name,
+        "size_bytes": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+    }
+
+    cache_hit = False
+    if bin_path.is_file() and meta_path.is_file():
+        try:
+            existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if existing_meta == expected_meta:
+                cache_hit = True
+        except Exception:
+            cache_hit = False
+
+    if not cache_hit:
+        data = await asyncio.to_thread(_compute_stage_envelope_bytes, audio_path, ENVELOPE_FPS)
+        fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), prefix=".stage_env.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(str(tmp_path), str(bin_path))
+            meta_path.write_text(json.dumps(expected_meta, indent=2), encoding="utf-8")
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    else:
+        data = bin_path.read_bytes()
+
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Stage-Envelope-Source": audio_path.name,
+            "X-Stage-Envelope-Cache": "hit" if cache_hit else "miss",
+        },
+    )

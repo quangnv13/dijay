@@ -17,6 +17,7 @@ export interface StageAudioSnapshot {
   activeTrackTitle: string;
   camelot: string | null;
   burstSignal: number;
+  preAnalyzed?: boolean;
   bins: Uint8Array; // length 64, 0..255
 }
 
@@ -47,6 +48,7 @@ interface StageShockwave {
   alpha: number;
   colorSlot: 0 | 1 | 2;
   lineWidth: number;
+  isBass: boolean;
 }
 
 export interface StageEngineState {
@@ -59,8 +61,12 @@ export interface StageEngineState {
   kickFlash: number;
   bassPunchTarget: number;
   bassPunch: number;
+  accentPulseTarget: number;
+  accentPulse: number;
   prevBass: number;
+  prevMidHigh: number;
   lastKickMs: number;
+  lastAccentMs: number;
   lastBurstSeen: number;
   strobeFlash: number;
   smoothBins: Float32Array; // 64 temporally + spatially smoothed bins (0..1)
@@ -78,8 +84,12 @@ export function createStageEngineState(): StageEngineState {
     kickFlash: 0,
     bassPunchTarget: 0,
     bassPunch: 0,
+    accentPulseTarget: 0,
+    accentPulse: 0,
     prevBass: 0,
+    prevMidHigh: 0,
     lastKickMs: 0,
+    lastAccentMs: 0,
     lastBurstSeen: 0,
     strobeFlash: 0,
     smoothBins: new Float32Array(64),
@@ -302,11 +312,14 @@ function drawSingleSilkyRing(
   transitionIntensity: number,
 ) {
   const isCenter = zoneIndex === 1;
-  // Elastic bass-beat swell (plush & weighty, never jerky)
-  const beatExpand =
-    state.bassPunch * (isCenter ? 0.3 : 0.25) * reactivity +
-    state.smoothBass * 0.1 * reactivity;
-  const pulseRadius = baseRadius * (1 + beatExpand);
+  // Clear Bass-vs-Other hierarchy:
+  // - BASS kick punches the rings BIG & BOLD (+36% center, +30% wings)
+  // - Mid/High (vocals/synths/hats) only gives a tiny delicate micro-breath (+4.5%)
+  const bassExpand =
+    state.bassPunch * (isCenter ? 0.36 : 0.3) * reactivity +
+    Math.pow(state.smoothBass, 1.7) * 0.1 * reactivity;
+  const accentBreath = state.accentPulse * (isCenter ? 0.045 : 0.038) * reactivity;
+  const pulseRadius = baseRadius * (1 + bassExpand + accentBreath);
 
   const mainRgb = isCenter
     ? palette.primaryRgb
@@ -318,11 +331,11 @@ function drawSingleSilkyRing(
   ctx.save();
   ctx.globalCompositeOperation = 'lighter';
 
-  // Layer 1: Velvety volumetric glow halo
-  const haloR = pulseRadius * 2.05;
+  // Layer 1: Velvety volumetric glow halo (flares strongly on bass, stays calm on mid/high)
+  const haloR = pulseRadius * (1.85 + state.bassPunch * 0.35);
   const halo = ctx.createRadialGradient(zone.cx, zone.cy, pulseRadius * 0.15, zone.cx, zone.cy, haloR);
-  halo.addColorStop(0, rgbaStr(mainRgb, (0.14 + state.bassPunch * 0.22) * depthStrength));
-  halo.addColorStop(0.45, rgbaStr(subRgb, (0.07 + state.smoothMid * 0.08) * depthStrength));
+  halo.addColorStop(0, rgbaStr(mainRgb, (0.12 + state.bassPunch * 0.28) * depthStrength));
+  halo.addColorStop(0.45, rgbaStr(subRgb, (0.04 + state.accentPulse * 0.06 + state.bassPunch * 0.08) * depthStrength));
   halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = halo;
   ctx.beginPath();
@@ -331,17 +344,17 @@ function drawSingleSilkyRing(
 
   // Layer 2: Soft recessed inner depth ring
   if (depthStrength > 0.25) {
-    const innerR = pulseRadius * (0.72 - state.bassPunch * 0.05);
+    const innerR = pulseRadius * (0.72 - state.bassPunch * 0.07);
     ctx.beginPath();
     ctx.arc(zone.cx, zone.cy, innerR, 0, Math.PI * 2);
-    ctx.strokeStyle = rgbaStr(subRgb, (0.14 + state.smoothBass * 0.16) * depthStrength);
-    ctx.lineWidth = isCenter ? 5.5 : 3.8;
+    ctx.strokeStyle = rgbaStr(subRgb, (0.12 + state.bassPunch * 0.24) * depthStrength);
+    ctx.lineWidth = (isCenter ? 5.0 : 3.4) + state.bassPunch * 4.5;
     ctx.stroke();
 
     ctx.beginPath();
     ctx.arc(zone.cx, zone.cy, innerR, 0, Math.PI * 2);
-    ctx.strokeStyle = rgbaStr(subRgb, (0.34 + state.smoothBass * 0.24) * depthStrength);
-    ctx.lineWidth = isCenter ? 1.6 : 1.2;
+    ctx.strokeStyle = rgbaStr(subRgb, (0.28 + state.bassPunch * 0.32) * depthStrength);
+    ctx.lineWidth = (isCenter ? 1.4 : 1.1) + state.bassPunch * 1.4;
     ctx.stroke();
   }
 
@@ -357,17 +370,18 @@ function drawSingleSilkyRing(
     const angB = (i / segs) * Math.PI * 2 + rotB;
     const mirrorIdx = i < segs / 2 ? i : segs - i;
     const binIdx = Math.min(58, Math.floor((mirrorIdx / (segs / 2)) * 38) + (zoneIndex === 1 ? 1 : 4));
-    const mag = Math.min(1.25, smoothBins[binIdx] * reactivity);
+    const mag = Math.min(1.2, smoothBins[binIdx] * reactivity);
     const organic =
-      Math.sin(angA * 3 + state.phase * 1.4) * 0.04 +
-      Math.cos(angA * 5 - state.phase * 0.9) * 0.025;
+      Math.sin(angA * 3 + state.phase * 1.4) * 0.03 +
+      Math.cos(angA * 5 - state.phase * 0.9) * 0.02;
 
+    // Bass drives bold outer swell; non-bass keeps wave delicate and close to the ring
     const rOut =
       pulseRadius *
-      (1.03 + organic + mag * (isCenter ? 0.34 : 0.28) * (1 + state.bassPunch * 0.25 + transitionIntensity * 0.15));
+      (1.02 + organic + mag * (isCenter ? 0.16 : 0.13) + state.bassPunch * (isCenter ? 0.24 : 0.18) * (1 + transitionIntensity * 0.15));
     const rSub =
       pulseRadius *
-      (0.98 - organic * 0.7 + mag * (isCenter ? 0.2 : 0.17));
+      (0.99 - organic * 0.6 + mag * (isCenter ? 0.12 : 0.1) + state.accentPulse * 0.06);
 
     outerPts.push({
       x: zone.cx + Math.cos(angA) * rOut,
@@ -379,7 +393,7 @@ function drawSingleSilkyRing(
     });
   }
 
-  // Outer liquid wave ribbon (soft wide bloom + glowing silk rim)
+  // Outer liquid wave ribbon (thick luminous bloom on bass, slim silk on mid/high)
   traceClosedSmoothCurve(ctx, outerPts);
   const waveFill = ctx.createRadialGradient(
     zone.cx,
@@ -390,53 +404,53 @@ function drawSingleSilkyRing(
     pulseRadius * 1.48,
   );
   waveFill.addColorStop(0, rgbaStr(mainRgb, 0.02));
-  waveFill.addColorStop(0.55, rgbaStr(mainRgb, 0.16 + state.bassPunch * 0.14));
-  waveFill.addColorStop(1, rgbaStr(subRgb, 0.02));
+  waveFill.addColorStop(0.55, rgbaStr(mainRgb, 0.09 + state.bassPunch * 0.22));
+  waveFill.addColorStop(1, rgbaStr(subRgb, 0.01));
   ctx.fillStyle = waveFill;
   ctx.fill();
 
-  ctx.strokeStyle = rgbaStr(mainRgb, 0.28 + state.bassPunch * 0.2);
-  ctx.lineWidth = (isCenter ? 9 : 6) + state.bassPunch * 4;
+  ctx.strokeStyle = rgbaStr(mainRgb, 0.2 + state.bassPunch * 0.34);
+  ctx.lineWidth = (isCenter ? 5.5 : 4.0) + state.bassPunch * 9;
   ctx.stroke();
 
-  ctx.strokeStyle = rgbaStr(mainRgb, 0.8 + state.bassPunch * 0.2);
-  ctx.lineWidth = isCenter ? 2.2 : 1.6;
+  ctx.strokeStyle = rgbaStr(mainRgb, 0.65 + state.bassPunch * 0.35);
+  ctx.lineWidth = (isCenter ? 1.8 : 1.3) + state.bassPunch * 1.8;
   ctx.stroke();
 
-  // Secondary counter-flowing silk wave
+  // Secondary delicate counter-flowing silk wave (responds softly to mid/high shimmer)
   traceClosedSmoothCurve(ctx, innerWavePts);
-  ctx.strokeStyle = rgbaStr(subRgb, 0.48 + state.smoothMid * 0.3);
-  ctx.lineWidth = isCenter ? 1.8 : 1.3;
+  ctx.strokeStyle = rgbaStr(subRgb, 0.34 + state.accentPulse * 0.42);
+  ctx.lineWidth = isCenter ? 1.3 : 1.0;
   ctx.stroke();
 
-  // Layer 4: Plush glowing core ring (3 soft passes for creamy neon bloom)
+  // Layer 4: Plush glowing core ring — thickens dramatically on BASS hits!
   ctx.beginPath();
   ctx.arc(zone.cx, zone.cy, pulseRadius, 0, Math.PI * 2);
-  ctx.strokeStyle = rgbaStr(mainRgb, 0.16 + state.bassPunch * 0.18);
-  ctx.lineWidth = (isCenter ? 24 : 16) + state.bassPunch * 14;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.arc(zone.cx, zone.cy, pulseRadius, 0, Math.PI * 2);
-  ctx.strokeStyle = rgbaStr(mainRgb, 0.5 + state.bassPunch * 0.32);
-  ctx.lineWidth = (isCenter ? 8 : 5.5) + state.bassPunch * 5;
+  ctx.strokeStyle = rgbaStr(mainRgb, 0.14 + state.bassPunch * 0.28);
+  ctx.lineWidth = (isCenter ? 18 : 12) + state.bassPunch * 24;
   ctx.stroke();
 
   ctx.beginPath();
   ctx.arc(zone.cx, zone.cy, pulseRadius, 0, Math.PI * 2);
-  ctx.strokeStyle = rgbaStr([255, 255, 255], 0.78 + state.bassPunch * 0.22);
-  ctx.lineWidth = (isCenter ? 2.8 : 2.0) + state.bassPunch * 1.8;
+  ctx.strokeStyle = rgbaStr(mainRgb, 0.46 + state.bassPunch * 0.42);
+  ctx.lineWidth = (isCenter ? 6.5 : 4.5) + state.bassPunch * 9;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(zone.cx, zone.cy, pulseRadius, 0, Math.PI * 2);
+  ctx.strokeStyle = rgbaStr([255, 255, 255], 0.72 + state.bassPunch * 0.28);
+  ctx.lineWidth = (isCenter ? 2.4 : 1.8) + state.bassPunch * 3.0;
   ctx.stroke();
 
   // Two ultra-clean orbiting silk arcs
   ctx.lineCap = 'round';
   for (let a = 0; a < 2; a++) {
     const start = state.phase * (zoneIndex === 1 ? -0.45 : 0.55) + a * Math.PI;
-    const sweep = Math.PI * (0.28 + state.bassPunch * 0.12);
+    const sweep = Math.PI * (0.24 + state.bassPunch * 0.18 + state.accentPulse * 0.05);
     ctx.beginPath();
     ctx.arc(zone.cx, zone.cy, pulseRadius * 1.14, start, start + sweep);
-    ctx.strokeStyle = rgbaStr(palette.accentRgb, 0.48 + state.bassPunch * 0.34);
-    ctx.lineWidth = isCenter ? 2.4 : 1.8;
+    ctx.strokeStyle = rgbaStr(palette.accentRgb, 0.4 + state.bassPunch * 0.42 + state.accentPulse * 0.15);
+    ctx.lineWidth = (isCenter ? 2.0 : 1.5) + state.bassPunch * 1.6;
     ctx.stroke();
   }
 
@@ -499,8 +513,13 @@ function drawHorizonSpectrumScene(
 ) {
   const { full } = zones;
   const horizonY = full.h * 0.56;
-  const punchZoom = 1 + state.bassPunch * 0.13 * reactivity + state.smoothBass * 0.035;
-  const verticalBoost = 1 + state.bassPunch * 0.4 * reactivity;
+  // Bold zoom ONLY on BASS; mid/high gives tiny subtle breath (+2.5%)
+  const punchZoom =
+    1 +
+    state.bassPunch * 0.18 * reactivity +
+    state.accentPulse * 0.025 * reactivity;
+  const verticalBoost =
+    1 + state.bassPunch * 0.52 * reactivity + state.accentPulse * 0.08 * reactivity;
 
   ctx.save();
   ctx.translate(full.cx, horizonY);
@@ -644,7 +663,12 @@ function drawSingleTunnel(
   const ctrlPtsCount = zoneIndex === 1 ? 12 : 10; // Smooth rounded soft-hex / soft-circle portals
   const maxR = Math.max(zone.w, zone.h) * 0.88;
   const scroll = state.tunnelOffset % 1;
-  const bassZoom = 1 + state.bassPunch * 0.32 * reactivity + state.smoothBass * 0.12 * reactivity;
+  // Strong bass zoom punch (+38%) vs delicate mid/high micro-shimmer (+4%)
+  const bassZoom =
+    1 +
+    state.bassPunch * 0.38 * reactivity +
+    state.accentPulse * 0.04 * reactivity +
+    Math.pow(state.smoothBass, 1.8) * 0.08 * reactivity;
 
   // Draw far-to-near so nearer brighter rings layer smoothly over distant ones
   for (let i = ringCount - 1; i >= 0; i--) {
@@ -766,28 +790,41 @@ function drawShockwaves(
       continue;
     }
     const rgb = pickPaletteRgb(palette, sw.colorSlot);
-    const curWidth = Math.max(0.8, sw.lineWidth * (1 - progress * 0.58));
+    const curWidth = Math.max(0.6, sw.lineWidth * (1 - progress * 0.58));
     clipZone(ctx, target, () => {
-      // Wide feathered outer halo
-      ctx.beginPath();
-      ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
-      ctx.strokeStyle = rgbaStr(rgb, sw.alpha * 0.16);
-      ctx.lineWidth = curWidth * 5.2;
-      ctx.stroke();
+      if (sw.isBass) {
+        // THICK, bold, multi-pass volumetric bass shockwave
+        ctx.beginPath();
+        ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = rgbaStr(rgb, sw.alpha * 0.22);
+        ctx.lineWidth = curWidth * 5.8;
+        ctx.stroke();
 
-      // Medium soft glow
-      ctx.beginPath();
-      ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
-      ctx.strokeStyle = rgbaStr(rgb, sw.alpha * 0.42);
-      ctx.lineWidth = curWidth * 2.2;
-      ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = rgbaStr(rgb, sw.alpha * 0.56);
+        ctx.lineWidth = curWidth * 2.4;
+        ctx.stroke();
 
-      // Delicate bright silk edge
-      ctx.beginPath();
-      ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
-      ctx.strokeStyle = rgbaStr([255, 255, 255], sw.alpha * 0.65);
-      ctx.lineWidth = curWidth * 0.7;
-      ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = rgbaStr([255, 255, 255], sw.alpha * 0.78);
+        ctx.lineWidth = curWidth * 0.85;
+        ctx.stroke();
+      } else {
+        // THIN, delicate mid/high ripple wave (clean contrast against thick bass waves)
+        ctx.beginPath();
+        ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = rgbaStr(rgb, sw.alpha * 0.24);
+        ctx.lineWidth = curWidth * 2.4;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(target.cx, target.cy, sw.radius, 0, Math.PI * 2);
+        ctx.strokeStyle = rgbaStr(rgb, sw.alpha * 0.75);
+        ctx.lineWidth = curWidth;
+        ctx.stroke();
+      }
     });
   }
   ctx.restore();
@@ -994,48 +1031,75 @@ export function renderStageFrame(
   const depthStrength = Math.max(0.2, Math.min(1.8, config.depth));
   const frameScale = dt * 60;
 
-  // 1. Frame-rate-independent silky audio envelope smoothing
-  const bassLerp = 1 - Math.pow(0.76, frameScale);
-  const midLerp = 1 - Math.pow(0.82, frameScale);
-  const highLerp = 1 - Math.pow(0.84, frameScale);
-  state.smoothBass += (audio.bass - state.smoothBass) * bassLerp;
-  state.smoothMid += (audio.mid - state.smoothMid) * midLerp;
-  state.smoothHigh += (audio.high - state.smoothHigh) * highLerp;
-  state.smoothRms += (audio.rms - state.smoothRms) * midLerp;
+  // 1. Asymmetric audio envelopes: ZERO-LAG fast attack, silky smooth release
+  const bassAttack = 1 - Math.pow(0.22, frameScale);
+  const bassRelease = 1 - Math.pow(0.82, frameScale);
+  const midAttack = 1 - Math.pow(0.38, frameScale);
+  const midRelease = 1 - Math.pow(0.84, frameScale);
+  state.smoothBass += (audio.bass - state.smoothBass) * (audio.bass > state.smoothBass ? bassAttack : bassRelease);
+  state.smoothMid += (audio.mid - state.smoothMid) * (audio.mid > state.smoothMid ? midAttack : midRelease);
+  state.smoothHigh += (audio.high - state.smoothHigh) * (audio.high > state.smoothHigh ? midAttack : midRelease);
+  state.smoothRms += (audio.rms - state.smoothRms) * midRelease;
 
-  // 2. Smooth 64-bin FFT (fast attack / silky decay + 3-tap spatial blur) for liquid curves
+  // 2. Smooth 64-bin FFT (instant attack / silky decay + 3-tap spatial blur + contrast gate)
   const sb = state.smoothBins;
-  const attackRate = 1 - Math.pow(0.62, frameScale);
-  const releaseRate = 1 - Math.pow(0.88, frameScale);
+  const attackRate = 1 - Math.pow(0.25, frameScale);
+  const releaseRate = 1 - Math.pow(0.86, frameScale);
   for (let i = 0; i < 64; i++) {
     const prev = (audio.bins[Math.max(0, i - 1)] || 0) / 255;
     const curr = (audio.bins[i] || 0) / 255;
     const next = (audio.bins[Math.min(63, i + 1)] || 0) / 255;
     const blurred = prev * 0.22 + curr * 0.56 + next * 0.22;
-    const rate = blurred > sb[i] ? attackRate : releaseRate;
-    sb[i] += (blurred - sb[i]) * rate;
+    // Contrast curve suppresses low-level jitter so real musical hits stand out
+    const shaped = Math.pow(blurred, 1.32);
+    const rate = shaped > sb[i] ? attackRate : releaseRate;
+    sb[i] += (shaped - sb[i]) * rate;
   }
 
-  const bassDelta = audio.bass - state.prevBass;
-  state.prevBass = audio.bass;
+  // Isolate strict Sub-Bass / Kick energy (bins 0..4) vs Mid/High melodic energy
+  let subBinSum = 0;
+  for (let i = 0; i < 5; i++) subBinSum += (audio.bins[i] || 0) / 255;
+  const subFromBins = subBinSum / 5;
+  const strictSubBass = Math.max(audio.bass, subFromBins * 0.92);
+
+  const bassDelta = strictSubBass - state.prevBass;
+  state.prevBass = strictSubBass;
+
+  const midHigh = audio.mid * 0.58 + audio.high * 0.42;
+  const midHighDelta = midHigh - state.prevMidHigh;
+  state.prevMidHigh = midHigh;
 
   const zones = resolvePixelZones(config, w, h);
   const webglMode = isWebGlStageStyle(config.style);
 
-  // 3. Kick & bass-beat detection with elastic attack-release punch envelope
+  // 3. Separate HEAVY BASS KICK vs DELICATE MID/HIGH ACCENT triggers
+  // When preAnalyzed=true, trust the zero-phase lookahead kick onset marker directly (0 false triggers!)
   const nowMs = performance.now();
-  const beatHit =
-    audio.isPlaying &&
-    ((bassDelta > 0.072 && audio.bass > 0.36) ||
-      audio.kickFlash > 0.64 ||
-      (audio.beatPhase < 0.085 && audio.bass > 0.32));
+  const strongBassKick = audio.isPlaying
+    ? audio.preAnalyzed
+      ? audio.kickFlash > 0.5
+      : (bassDelta > 0.08 && strictSubBass > 0.44) ||
+        (audio.kickFlash > 0.72 && strictSubBass > 0.4) ||
+        (audio.beatPhase < 0.075 && strictSubBass > 0.48)
+    : false;
 
-  if (beatHit && nowMs - state.lastKickMs > 175) {
+  const kickDebounceMs = audio.preAnalyzed ? 120 : 180;
+  const midHighAccent =
+    audio.isPlaying &&
+    !strongBassKick &&
+    nowMs - state.lastKickMs > 130 &&
+    nowMs - state.lastAccentMs > 230 &&
+    midHighDelta > 0.06 &&
+    midHigh > 0.28;
+
+  if (strongBassKick && nowMs - state.lastKickMs > kickDebounceMs) {
     state.lastKickMs = nowMs;
     state.kickFlash = 1.0;
+    // ZERO-LAG instant attack on the exact kick frame (silky release handles smoothness)
+    state.bassPunch = 1.0;
     state.bassPunchTarget = 1.0;
 
-    if (!webglMode && state.shockwaves.length < 22) {
+    if (!webglMode && state.shockwaves.length < 24) {
       if (config.style === 'triple_rings') {
         const centerBaseR = zones.center.minDim * 0.3;
         const wingBaseR = Math.min(
@@ -1045,60 +1109,112 @@ export function renderStageFrame(
         );
         for (const zIdx of [0, 1, 2] as const) {
           const z = zIdx === 0 ? zones.left : zIdx === 1 ? zones.center : zones.right;
-          const startR = zIdx === 1 ? centerBaseR * 1.03 : wingBaseR * 1.03;
+          const startR = zIdx === 1 ? centerBaseR * 1.04 : wingBaseR * 1.04;
           const slot = (zIdx === 1 ? 0 : zIdx === 0 ? 1 : 2) as 0 | 1 | 2;
-          const maxR = Math.hypot(z.w * 0.5, z.h * 0.5) * 1.06;
-          const baseSpeed = (maxR - startR) * 0.072;
+          const maxR = Math.hypot(z.w * 0.5, z.h * 0.5) * 1.08;
+          const baseSpeed = (maxR - startR) * 0.074;
+          // THICK bold bass shockwave
           state.shockwaves.push({
             zoneIdx: zIdx,
             startRadius: startR,
             radius: startR,
             maxRadius: maxR,
             speed: baseSpeed,
-            alpha: zIdx === 1 ? 0.88 : 0.7,
+            alpha: zIdx === 1 ? 0.94 : 0.78,
             colorSlot: slot,
-            lineWidth: zIdx === 1 ? 4.4 : 3.0,
+            lineWidth: zIdx === 1 ? 6.8 : 4.6,
+            isBass: true,
           });
+          // Secondary thick bass echo right behind it
           state.shockwaves.push({
             zoneIdx: zIdx,
             startRadius: startR * 0.92,
             radius: startR * 0.92,
             maxRadius: maxR * 0.94,
-            speed: baseSpeed * 0.76,
-            alpha: zIdx === 1 ? 0.48 : 0.36,
+            speed: baseSpeed * 0.74,
+            alpha: zIdx === 1 ? 0.54 : 0.42,
             colorSlot: 2,
-            lineWidth: zIdx === 1 ? 2.1 : 1.5,
+            lineWidth: zIdx === 1 ? 3.2 : 2.2,
+            isBass: true,
           });
         }
       } else {
         const startR = zones.full.minDim * 0.14;
-        const maxR = Math.max(w, h) * 0.62;
+        const maxR = Math.max(w, h) * 0.65;
         state.shockwaves.push({
           zoneIdx: -1,
           startRadius: startR,
           radius: startR,
           maxRadius: maxR,
-          speed: (maxR - startR) * 0.068,
-          alpha: 0.72,
+          speed: (maxR - startR) * 0.07,
+          alpha: 0.82,
           colorSlot: 0,
-          lineWidth: 3.6 + state.smoothBass * 2.4,
+          lineWidth: 5.5 + strictSubBass * 2.5,
+          isBass: true,
+        });
+      }
+    }
+  } else if (midHighAccent) {
+    state.lastAccentMs = nowMs;
+    const peak = Math.min(0.85, 0.45 + midHigh * 0.5);
+    state.accentPulse = Math.max(state.accentPulse, peak);
+    state.accentPulseTarget = peak;
+
+    if (!webglMode && state.shockwaves.length < 24) {
+      if (config.style === 'triple_rings') {
+        const centerBaseR = zones.center.minDim * 0.3;
+        const wingBaseR = Math.min(
+          zones.left.minDim * 0.24,
+          zones.right.minDim * 0.24,
+          centerBaseR * 0.6,
+        );
+        for (const zIdx of [0, 1, 2] as const) {
+          const z = zIdx === 0 ? zones.left : zIdx === 1 ? zones.center : zones.right;
+          const startR = zIdx === 1 ? centerBaseR * 1.02 : wingBaseR * 1.02;
+          const maxR = Math.hypot(z.w * 0.5, z.h * 0.5) * 0.92;
+          // THIN delicate mid/high ripple wave
+          state.shockwaves.push({
+            zoneIdx: zIdx,
+            startRadius: startR,
+            radius: startR,
+            maxRadius: maxR,
+            speed: (maxR - startR) * 0.056,
+            alpha: zIdx === 1 ? 0.5 : 0.38,
+            colorSlot: 1,
+            lineWidth: zIdx === 1 ? 1.35 : 1.0,
+            isBass: false,
+          });
+        }
+      } else {
+        const startR = zones.full.minDim * 0.14;
+        const maxR = Math.max(w, h) * 0.55;
+        state.shockwaves.push({
+          zoneIdx: -1,
+          startRadius: startR,
+          radius: startR,
+          maxRadius: maxR,
+          speed: (maxR - startR) * 0.055,
+          alpha: 0.42,
+          colorSlot: 1,
+          lineWidth: 1.25,
+          isBass: false,
         });
       }
     }
   }
 
-  // Smooth elastic bassPunch curve (soft ~50ms attack, velvety release)
+  // Silky exponential decay after 0ms instant attack (snappy hit, plush smooth release)
   state.bassPunchTarget *= Math.pow(0.84, frameScale);
-  const punchChase = state.bassPunchTarget > state.bassPunch
-    ? 1 - Math.pow(0.54, frameScale)
-    : 1 - Math.pow(0.86, frameScale);
-  state.bassPunch += (state.bassPunchTarget - state.bassPunch) * punchChase;
+  state.bassPunch = Math.max(state.bassPunchTarget, state.bassPunch * Math.pow(0.85, frameScale));
+
+  state.accentPulseTarget *= Math.pow(0.85, frameScale);
+  state.accentPulse = Math.max(state.accentPulseTarget, state.accentPulse * Math.pow(0.86, frameScale));
   state.kickFlash *= Math.pow(0.86, frameScale);
 
   if (audio.burstSignal !== state.lastBurstSeen) {
     state.lastBurstSeen = audio.burstSignal;
     state.kickFlash = 1.0;
-    state.bassPunchTarget = 1.15;
+    state.bassPunchTarget = 1.18;
     state.strobeFlash = 0.48;
     if (!webglMode) {
       for (const zIdx of [0, 1, 2] as const) {
@@ -1111,9 +1227,10 @@ export function renderStageFrame(
           radius: startR,
           maxRadius: maxR,
           speed: (maxR - startR) * 0.082,
-          alpha: 0.92,
+          alpha: 0.94,
           colorSlot: 2,
-          lineWidth: 4.5,
+          lineWidth: 6.5,
+          isBass: true,
         });
       }
     }
