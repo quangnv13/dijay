@@ -69,6 +69,8 @@ const VIS_MODES: Array<{ id: VisualizerMode; label: string }> = [
   { id: 'vortex', label: 'Cyber Vortex' },
 ];
 
+const VISUAL_ONLY_IDLE_SYNC_MS = 5000;
+
 function computeCrossfaderCutAmount(manualVal: number, autoVal: number): number {
   const denom = Math.max(0.75, 1 + Math.abs(autoVal));
   return Math.max(0, Math.min(1, Math.abs(manualVal - autoVal) / denom));
@@ -174,8 +176,13 @@ export const LiveDeckPage: React.FC<Props> = ({
     right: false,
   });
   const lastActiveTrackIndexRef = useRef<number | null>(null);
+  const lastActiveTransitionIndexRef = useRef<number | null>(null);
+  const lastManualInteractionTsRef = useRef<number>(0);
+  const pointerDownRef = useRef<boolean>(false);
   const burstSignalRef = useRef<number>(0);
 
+  const deckAControlRef = useRef<DeckPlatterControl>({ spinDir: 0, stopped: false });
+  const deckBControlRef = useRef<DeckPlatterControl>({ spinDir: 0, stopped: false });
   const [deckAControl, setDeckAControl] = useState<DeckPlatterControl>({ spinDir: 0, stopped: false });
   const [deckBControl, setDeckBControl] = useState<DeckPlatterControl>({ spinDir: 0, stopped: false });
 
@@ -351,22 +358,67 @@ export const LiveDeckPage: React.FC<Props> = ({
     };
   }, []);
 
+  const markManualInteraction = useCallback(() => {
+    lastManualInteractionTsRef.current = performance.now();
+  }, []);
+
+  const syncVisualOverridesToChoreography = useCallback(() => {
+    const k = manualKnobsRef.current;
+    const hasKnobs =
+      Math.abs(k.hi) > 1e-4 ||
+      Math.abs(k.mid) > 1e-4 ||
+      Math.abs(k.low) > 1e-4 ||
+      Math.abs(k.filter) > 1e-4;
+    if (hasKnobs) {
+      manualKnobsRef.current = { hi: 0, mid: 0, low: 0, filter: 0 };
+      setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
+      setLiveFilter(0);
+    }
+    if (
+      manualCrossfaderRef.current !== null ||
+      crossfaderPunchHeldRef.current ||
+      crossfaderArrowHeldRef.current.left ||
+      crossfaderArrowHeldRef.current.right
+    ) {
+      manualCrossfaderRef.current = null;
+      crossfaderPunchHeldRef.current = false;
+      crossfaderArrowHeldRef.current = { left: false, right: false };
+      setManualCrossfader(null);
+      setCrossfaderPunched(false);
+      liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
+    }
+    if (deckAControlRef.current.stopped || deckAControlRef.current.spinDir !== 0) {
+      deckAControlRef.current = { spinDir: 0, stopped: false };
+      setDeckAControl({ spinDir: 0, stopped: false });
+    }
+    if (deckBControlRef.current.stopped || deckBControlRef.current.spinDir !== 0) {
+      deckBControlRef.current = { spinDir: 0, stopped: false };
+      setDeckBControl({ spinDir: 0, stopped: false });
+    }
+  }, []);
+
   const applyKnobValue = useCallback(
     (knob: MixerKnobKey, rawVal: number) => {
+      markManualInteraction();
       const clamped = Math.max(-1, Math.min(1, rawVal));
-      if (Math.abs(clamped) > 0.01) {
-        ensureAudioGraph();
-      }
       manualKnobsRef.current[knob] = clamped;
       setManualKnobs({ ...manualKnobsRef.current });
       if (knob === 'filter') {
         setLiveFilter(clamped);
+      }
+      if (!liveJamEnabledRef.current) {
+        return;
+      }
+      if (Math.abs(clamped) > 0.01) {
+        ensureAudioGraph();
+      }
+      if (knob === 'filter') {
         liveEngineRef.current?.setMasterFilter(clamped);
       } else {
         liveEngineRef.current?.setEqBand(knob, clamped);
       }
     },
-    [ensureAudioGraph],
+    [ensureAudioGraph, markManualInteraction],
   );
 
   const resetKnob = useCallback(
@@ -413,6 +465,7 @@ export const LiveDeckPage: React.FC<Props> = ({
 
   const applyCrossfaderValue = useCallback(
     (rawVal: number) => {
+      markManualInteraction();
       const clamped = Math.max(-1, Math.min(1, rawVal));
       manualCrossfaderRef.current = clamped;
       setManualCrossfader(clamped);
@@ -423,11 +476,12 @@ export const LiveDeckPage: React.FC<Props> = ({
         liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
       }
     },
-    [ensureAudioGraph, syncCrossfaderAudio],
+    [ensureAudioGraph, markManualInteraction, syncCrossfaderAudio],
   );
 
   const handleCrossfaderModeChange = useCallback(
     (mode: LiveCrossfaderMode) => {
+      markManualInteraction();
       crossfaderModeRef.current = mode;
       setCrossfaderMode(mode);
       if (liveJamEnabledRef.current && manualCrossfaderRef.current !== null) {
@@ -435,7 +489,7 @@ export const LiveDeckPage: React.FC<Props> = ({
         syncCrossfaderAudio(manualCrossfaderRef.current, deckStateRef.current.crossfader);
       }
     },
-    [ensureAudioGraph, syncCrossfaderAudio],
+    [ensureAudioGraph, markManualInteraction, syncCrossfaderAudio],
   );
 
   const toggleLiveJam = useCallback(() => {
@@ -443,18 +497,14 @@ export const LiveDeckPage: React.FC<Props> = ({
     setLiveJamEnabled((prev) => {
       const next = !prev;
       liveJamEnabledRef.current = next;
+      // Always pull crossfader, knobs & platters back to choreography state on toggle so stale visual-only drags never surprise-affect audio
+      syncVisualOverridesToChoreography();
+      resetAllKnobs();
+      setLiveLowKill(false);
       liveEngineRef.current?.setEnabled(next);
-      // Always pull crossfader back to AUTO on toggle so stale fake drags never surprise-cut audio
-      resetCrossfaderToAuto();
-      if (!next) {
-        manualKnobsRef.current = { hi: 0, mid: 0, low: 0, filter: 0 };
-        setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
-        setLiveFilter(0);
-        setLiveLowKill(false);
-      }
       return next;
     });
-  }, [ensureAudioGraph, resetCrossfaderToAuto]);
+  }, [ensureAudioGraph, syncVisualOverridesToChoreography, resetAllKnobs]);
 
   const handleLiveFilterChange = useCallback(
     (val: number) => {
@@ -464,6 +514,7 @@ export const LiveDeckPage: React.FC<Props> = ({
   );
 
   const handleToggleLowKill = useCallback(() => {
+    if (!liveJamEnabledRef.current) return;
     ensureAudioGraph();
     setLiveLowKill((prev) => {
       const next = !prev;
@@ -651,9 +702,11 @@ export const LiveDeckPage: React.FC<Props> = ({
             manualKnobsRef.current[knob] = nextVal;
             knobChanged = true;
             if (knob === 'filter') {
-              liveEngineRef.current?.setMasterFilter(nextVal);
               setLiveFilter(nextVal);
-            } else {
+              if (liveJamEnabledRef.current) {
+                liveEngineRef.current?.setMasterFilter(nextVal);
+              }
+            } else if (liveJamEnabledRef.current) {
               liveEngineRef.current?.setEqBand(knob, nextVal);
             }
           }
@@ -698,11 +751,16 @@ export const LiveDeckPage: React.FC<Props> = ({
       );
       deckStateRef.current = nextState;
 
-      // Auto-reset crossfader back to choreography state whenever advancing to another track
-      if (
+      // Track & transition change detection + visual-only auto-sync when Múa Live is OFF
+      const trackChanged =
         lastActiveTrackIndexRef.current !== null &&
-        lastActiveTrackIndexRef.current !== nextState.activeTrackIndex
-      ) {
+        lastActiveTrackIndexRef.current !== nextState.activeTrackIndex;
+      const currTrIdx = nextState.activeTransition ? nextState.activeTransition.index : null;
+      const transitionChanged =
+        lastActiveTransitionIndexRef.current !== currTrIdx &&
+        (lastActiveTransitionIndexRef.current !== null || currTrIdx !== null);
+
+      if (trackChanged) {
         if (manualCrossfaderRef.current !== null || crossfaderPunchHeldRef.current) {
           manualCrossfaderRef.current = null;
           crossfaderPunchHeldRef.current = false;
@@ -712,7 +770,48 @@ export const LiveDeckPage: React.FC<Props> = ({
           liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
         }
       }
+
+      if (!liveJamEnabledRef.current) {
+        const isUserInteracting =
+          pointerDownRef.current ||
+          heldFxPadsRef.current.size > 0 ||
+          heldSamplerPadsRef.current.size > 0 ||
+          heldExtendedFxRef.current.size > 0 ||
+          heldKnobKeysRef.current.size > 0 ||
+          arrowHeldRef.current.up ||
+          arrowHeldRef.current.down ||
+          crossfaderPunchHeldRef.current ||
+          crossfaderArrowHeldRef.current.left ||
+          crossfaderArrowHeldRef.current.right ||
+          deckAControlRef.current.spinDir !== 0 ||
+          deckBControlRef.current.spinDir !== 0;
+
+        if (isUserInteracting) {
+          lastManualInteractionTsRef.current = now;
+        }
+
+        const k = manualKnobsRef.current;
+        const hasVisualOverrides =
+          Math.abs(k.hi) > 1e-4 ||
+          Math.abs(k.mid) > 1e-4 ||
+          Math.abs(k.low) > 1e-4 ||
+          Math.abs(k.filter) > 1e-4 ||
+          manualCrossfaderRef.current !== null ||
+          deckAControlRef.current.stopped ||
+          deckBControlRef.current.stopped;
+
+        if (hasVisualOverrides && !isUserInteracting) {
+          const idleTimedOut =
+            lastManualInteractionTsRef.current > 0 &&
+            now - lastManualInteractionTsRef.current >= VISUAL_ONLY_IDLE_SYNC_MS;
+          if (trackChanged || transitionChanged || idleTimedOut) {
+            syncVisualOverridesToChoreography();
+          }
+        }
+      }
+
       lastActiveTrackIndexRef.current = nextState.activeTrackIndex;
+      lastActiveTransitionIndexRef.current = currTrIdx;
 
       // Keep Live Crossfader DSP synced (strictly only when DJ Live is ON)
       if (manualCrossfaderRef.current !== null) {
@@ -785,7 +884,7 @@ export const LiveDeckPage: React.FC<Props> = ({
         window.clearInterval(bgInterval);
       }
     };
-  }, [projectName]);
+  }, [projectName, syncVisualOverridesToChoreography]);
 
   const togglePlay = useCallback(async () => {
     const audioEl = audioRef.current;
@@ -825,9 +924,14 @@ export const LiveDeckPage: React.FC<Props> = ({
     );
     deckStateRef.current = st;
     lastActiveTrackIndexRef.current = st.activeTrackIndex;
-    resetCrossfaderToAuto();
+    lastActiveTransitionIndexRef.current = st.activeTransition ? st.activeTransition.index : null;
+    if (!liveJamEnabledRef.current) {
+      syncVisualOverridesToChoreography();
+    } else {
+      resetCrossfaderToAuto();
+    }
     setDeckState(st);
-  }, [resetCrossfaderToAuto]);
+  }, [resetCrossfaderToAuto, syncVisualOverridesToChoreography]);
 
   const jumpNextTransition = useCallback(() => {
     const pl = payloadRef.current;
@@ -855,6 +959,7 @@ export const LiveDeckPage: React.FC<Props> = ({
 
   const pressPad = useCallback(
     (key: FxPadKey) => {
+      markManualInteraction();
       if (heldFxPadsRef.current.has(key)) return;
       heldFxPadsRef.current.add(key);
       manualBoostsRef.current[key] = 1.0;
@@ -864,16 +969,21 @@ export const LiveDeckPage: React.FC<Props> = ({
         liveEngineRef.current?.startFxPad(key, deckStateRef.current.masterBpm || 136);
       }
     },
-    [ensureAudioGraph],
+    [ensureAudioGraph, markManualInteraction],
   );
 
-  const releasePad = useCallback((key: FxPadKey) => {
-    heldFxPadsRef.current.delete(key);
-    liveEngineRef.current?.releaseFxPad(key);
-  }, []);
+  const releasePad = useCallback(
+    (key: FxPadKey) => {
+      markManualInteraction();
+      heldFxPadsRef.current.delete(key);
+      liveEngineRef.current?.releaseFxPad(key);
+    },
+    [markManualInteraction],
+  );
 
   const pressSampler = useCallback(
     (key: SamplerPadKey) => {
+      markManualInteraction();
       if (heldSamplerPadsRef.current.has(key)) return;
       heldSamplerPadsRef.current.add(key);
       manualSamplerBoostsRef.current[key] = 1.0;
@@ -883,16 +993,21 @@ export const LiveDeckPage: React.FC<Props> = ({
         liveEngineRef.current?.startSamplerPad(key);
       }
     },
-    [ensureAudioGraph],
+    [ensureAudioGraph, markManualInteraction],
   );
 
-  const releaseSampler = useCallback((key: SamplerPadKey) => {
-    heldSamplerPadsRef.current.delete(key);
-    liveEngineRef.current?.releaseSamplerPad(key);
-  }, []);
+  const releaseSampler = useCallback(
+    (key: SamplerPadKey) => {
+      markManualInteraction();
+      heldSamplerPadsRef.current.delete(key);
+      liveEngineRef.current?.releaseSamplerPad(key);
+    },
+    [markManualInteraction],
+  );
 
   const pressExtFx = useCallback(
     (key: ExtendedFxKey) => {
+      markManualInteraction();
       if (heldExtendedFxRef.current.has(key)) return;
       const def = EXTENDED_FX_DEFS.find((d) => d.key === key);
       heldExtendedFxRef.current.add(key);
@@ -903,30 +1018,40 @@ export const LiveDeckPage: React.FC<Props> = ({
         liveEngineRef.current?.startFxPad(def.padKey, deckStateRef.current.masterBpm || 136);
       }
     },
-    [ensureAudioGraph],
+    [ensureAudioGraph, markManualInteraction],
   );
 
-  const releaseExtFx = useCallback((key: ExtendedFxKey) => {
-    if (!heldExtendedFxRef.current.has(key)) return;
-    const def = EXTENDED_FX_DEFS.find((d) => d.key === key);
-    heldExtendedFxRef.current.delete(key);
-    if (def) {
-      const stillHeldForParent =
-        heldFxPadsRef.current.has(def.padKey) ||
-        Array.from(heldExtendedFxRef.current).some((other) => {
-          const otherDef = EXTENDED_FX_DEFS.find((d) => d.key === other);
-          return otherDef?.padKey === def.padKey;
-        });
-      if (!stillHeldForParent) {
-        liveEngineRef.current?.releaseFxPad(def.padKey);
+  const releaseExtFx = useCallback(
+    (key: ExtendedFxKey) => {
+      markManualInteraction();
+      if (!heldExtendedFxRef.current.has(key)) return;
+      const def = EXTENDED_FX_DEFS.find((d) => d.key === key);
+      heldExtendedFxRef.current.delete(key);
+      if (def) {
+        const stillHeldForParent =
+          heldFxPadsRef.current.has(def.padKey) ||
+          Array.from(heldExtendedFxRef.current).some((other) => {
+            const otherDef = EXTENDED_FX_DEFS.find((d) => d.key === other);
+            return otherDef?.padKey === def.padKey;
+          });
+        if (!stillHeldForParent) {
+          liveEngineRef.current?.releaseFxPad(def.padKey);
+        }
       }
-    }
-  }, []);
+    },
+    [markManualInteraction],
+  );
 
   const setDeckSpin = useCallback(
     (deck: 'A' | 'B', dir: -1 | 0 | 1) => {
+      markManualInteraction();
+      const ctrlRef = deck === 'A' ? deckAControlRef : deckBControlRef;
       const setter = deck === 'A' ? setDeckAControl : setDeckBControl;
-      setter((prev) => (prev.spinDir === dir ? prev : { ...prev, spinDir: dir }));
+      if (ctrlRef.current.spinDir !== dir) {
+        const nextCtrl = { ...ctrlRef.current, spinDir: dir };
+        ctrlRef.current = nextCtrl;
+        setter(nextCtrl);
+      }
       if (dir !== 0) {
         burstSignalRef.current += 1;
         if (dir === -1 && liveJamEnabledRef.current) {
@@ -937,14 +1062,21 @@ export const LiveDeckPage: React.FC<Props> = ({
         liveEngineRef.current?.releaseFxPad('brake_spin');
       }
     },
-    [ensureAudioGraph],
+    [ensureAudioGraph, markManualInteraction],
   );
 
-  const toggleDeckStop = useCallback((deck: 'A' | 'B') => {
-    const setter = deck === 'A' ? setDeckAControl : setDeckBControl;
-    setter((prev) => ({ ...prev, stopped: !prev.stopped }));
-    burstSignalRef.current += 1;
-  }, []);
+  const toggleDeckStop = useCallback(
+    (deck: 'A' | 'B') => {
+      markManualInteraction();
+      const ctrlRef = deck === 'A' ? deckAControlRef : deckBControlRef;
+      const setter = deck === 'A' ? setDeckAControl : setDeckBControl;
+      const nextCtrl = { ...ctrlRef.current, stopped: !ctrlRef.current.stopped };
+      ctrlRef.current = nextCtrl;
+      setter(nextCtrl);
+      burstSignalRef.current += 1;
+    },
+    [markManualInteraction],
+  );
 
   const releaseAllHeld = useCallback(() => {
     for (const k of Array.from(heldFxPadsRef.current)) {
@@ -965,8 +1097,14 @@ export const LiveDeckPage: React.FC<Props> = ({
     if (crossfaderPunchHeldRef.current) {
       resetCrossfaderToAuto();
     }
-    setDeckAControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
-    setDeckBControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
+    if (deckAControlRef.current.spinDir !== 0) {
+      deckAControlRef.current = { ...deckAControlRef.current, spinDir: 0 };
+      setDeckAControl(deckAControlRef.current);
+    }
+    if (deckBControlRef.current.spinDir !== 0) {
+      deckBControlRef.current = { ...deckBControlRef.current, spinDir: 0 };
+      setDeckBControl(deckBControlRef.current);
+    }
   }, [releasePad, releaseSampler, releaseExtFx, resetCrossfaderToAuto]);
 
   // One-shot trigger for MixCueNotification quick-tap badge
@@ -1083,7 +1221,9 @@ export const LiveDeckPage: React.FC<Props> = ({
         if (!heldKnobKeysRef.current.has(knobKey)) {
           heldKnobKeysRef.current.add(knobKey);
           syncHeldKnobState();
-          ensureAudioGraph();
+          if (liveJamEnabledRef.current) {
+            ensureAudioGraph();
+          }
         }
         return;
       }
@@ -1156,6 +1296,9 @@ export const LiveDeckPage: React.FC<Props> = ({
       if (e.code === 'Space') {
         e.preventDefault();
         if (!e.repeat) void togglePlay();
+      } else if (e.code === 'KeyM' || e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        if (!e.repeat) toggleLiveJam();
       } else if (e.code === 'KeyN' || e.key === 'n' || e.key === 'N') {
         e.preventDefault();
         if (!e.repeat) jumpNextTransition();
@@ -1176,6 +1319,8 @@ export const LiveDeckPage: React.FC<Props> = ({
       } else if (e.key === 'Escape') {
         e.preventDefault();
         releaseAllHeld();
+        deckAControlRef.current = { spinDir: 0, stopped: false };
+        deckBControlRef.current = { spinDir: 0, stopped: false };
         setDeckAControl({ spinDir: 0, stopped: false });
         setDeckBControl({ spinDir: 0, stopped: false });
         resetAllKnobs();
@@ -1263,7 +1408,15 @@ export const LiveDeckPage: React.FC<Props> = ({
       }
     };
 
+    const onGlobalPointerDown = () => {
+      pointerDownRef.current = true;
+    };
+
     const onGlobalRelease = () => {
+      if (pointerDownRef.current) {
+        pointerDownRef.current = false;
+        markManualInteraction();
+      }
       if (
         heldFxPadsRef.current.size > 0 ||
         heldSamplerPadsRef.current.size > 0 ||
@@ -1277,8 +1430,14 @@ export const LiveDeckPage: React.FC<Props> = ({
       ) {
         releaseAllHeld();
       } else {
-        setDeckAControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
-        setDeckBControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
+        if (deckAControlRef.current.spinDir !== 0) {
+          deckAControlRef.current = { ...deckAControlRef.current, spinDir: 0 };
+          setDeckAControl(deckAControlRef.current);
+        }
+        if (deckBControlRef.current.spinDir !== 0) {
+          deckBControlRef.current = { ...deckBControlRef.current, spinDir: 0 };
+          setDeckBControl(deckBControlRef.current);
+        }
       }
     };
 
@@ -1288,6 +1447,7 @@ export const LiveDeckPage: React.FC<Props> = ({
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('pointerdown', onGlobalPointerDown);
     window.addEventListener('pointerup', onGlobalRelease);
     window.addEventListener('pointercancel', onGlobalRelease);
     window.addEventListener('mouseup', onGlobalRelease);
@@ -1296,6 +1456,7 @@ export const LiveDeckPage: React.FC<Props> = ({
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('pointerdown', onGlobalPointerDown);
       window.removeEventListener('pointerup', onGlobalRelease);
       window.removeEventListener('pointercancel', onGlobalRelease);
       window.removeEventListener('mouseup', onGlobalRelease);
@@ -1304,6 +1465,7 @@ export const LiveDeckPage: React.FC<Props> = ({
     };
   }, [
     togglePlay,
+    toggleLiveJam,
     jumpNextTransition,
     jumpTrackDelta,
     toggleFullscreen,
@@ -1323,6 +1485,7 @@ export const LiveDeckPage: React.FC<Props> = ({
     resetAllKnobs,
     applyCrossfaderValue,
     resetCrossfaderToAuto,
+    markManualInteraction,
   ]);
 
   const totalDuration = duration || payload?.duration_sec || 1;
@@ -1459,6 +1622,9 @@ export const LiveDeckPage: React.FC<Props> = ({
             >
               <Sliders className="h-3 w-3" />
               <span>{liveJamEnabled ? t('live.liveJamOn') : t('live.liveJamOff')}</span>
+              <span className="rounded border border-current/30 bg-black/25 px-1 font-mono text-[8px] font-bold opacity-80">
+                M
+              </span>
               <span
                 className={`relative inline-flex h-3.5 w-6 items-center rounded-full transition-colors ${
                   liveJamEnabled ? 'bg-emerald-400' : 'bg-zinc-700'
@@ -1994,6 +2160,7 @@ export const LiveDeckPage: React.FC<Props> = ({
                 <span className="hidden xl:inline text-[10px] text-zinc-500">
                   {t('live.shortcutsPrefix')}{' '}
                   <strong className="text-zinc-300">Space</strong> {t('live.scPlay')} •{' '}
+                  <strong className="text-zinc-300">M</strong> {t('live.scLiveJam')} •{' '}
                   <strong className="text-zinc-300">Z/X/C</strong> {t('live.scDeckA')} •{' '}
                   <strong className="text-zinc-300">, / . / /</strong> {t('live.scDeckB')} •{' '}
                   <strong className="text-zinc-300">1–8</strong> {t('live.scPads')} •{' '}

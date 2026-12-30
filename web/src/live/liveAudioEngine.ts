@@ -213,6 +213,7 @@ export class LiveAudioPerformanceEngine {
   }
 
   public setLowKill(killed: boolean): void {
+    if (!this.enabled) return;
     this.lowKillActive = killed;
     this.applyLowEq();
   }
@@ -227,7 +228,11 @@ export class LiveAudioPerformanceEngine {
 
   private applyLowEq(): void {
     const now = this.ctx.currentTime;
-    const gainDb = this.lowKillActive ? -26.0 : this.mapEqKnobToDb(this.eqValues.low, 26.0, 8.0);
+    const gainDb = !this.enabled
+      ? 0.0
+      : this.lowKillActive
+      ? -26.0
+      : this.mapEqKnobToDb(this.eqValues.low, 26.0, 8.0);
     this.lowKillFilter.gain.cancelScheduledValues(now);
     this.lowKillFilter.gain.setTargetAtTime(gainDb, now, 0.018);
   }
@@ -239,18 +244,20 @@ export class LiveAudioPerformanceEngine {
     }
     const now = this.ctx.currentTime;
     const node = band === 'hi' ? this.eqHighFilter : this.eqMidFilter;
-    const gainDb = this.mapEqKnobToDb(val, 24.0, 8.0);
+    const gainDb = this.enabled ? this.mapEqKnobToDb(val, 24.0, 8.0) : 0.0;
     node.gain.cancelScheduledValues(now);
     node.gain.setTargetAtTime(gainDb, now, 0.018);
   }
 
   public setEqBand(band: 'hi' | 'mid' | 'low', val: number): void {
+    if (!this.enabled) return;
     const clamped = Math.max(-1, Math.min(1, val));
     this.eqValues[band] = clamped;
     this.applyEqBand(band, clamped);
   }
 
   public setMasterFilter(val: number): void {
+    if (!this.enabled) return;
     this.masterFilterValue = Math.max(-1, Math.min(1, val));
     this.applyMasterFilter(this.masterFilterValue);
   }
@@ -260,7 +267,7 @@ export class LiveAudioPerformanceEngine {
     this.masterFilter.frequency.cancelScheduledValues(now);
     this.masterFilter.Q.cancelScheduledValues(now);
 
-    if (Math.abs(val) < 0.04) {
+    if (!this.enabled || Math.abs(val) < 0.04) {
       this.masterFilter.type = 'allpass';
       this.masterFilter.frequency.setTargetAtTime(1000, now, 0.02);
       this.masterFilter.Q.setTargetAtTime(1.0, now, 0.02);
@@ -632,6 +639,7 @@ export class LiveAudioPerformanceEngine {
     const fxKey = `fx:${key}`;
     this.pressTokens.set(fxKey, (this.pressTokens.get(fxKey) ?? 0) + 1);
     this.heldKeys.delete(fxKey);
+    if (!this.enabled) return;
     const now = this.ctx.currentTime;
 
     switch (key) {
