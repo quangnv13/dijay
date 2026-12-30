@@ -10,6 +10,7 @@ import {
   type LiveDeckState,
 } from '../../live/choreography';
 import type { AudioMetrics } from './AudioVisualizerCanvas';
+import type { LiveCrossfaderMode } from '../../live/liveAudioEngine';
 
 export type MixerKnobKey = 'hi' | 'mid' | 'low' | 'filter';
 
@@ -29,6 +30,13 @@ interface Props {
   heldKnobs?: Record<MixerKnobKey, boolean>;
   onKnobChange?: (knob: MixerKnobKey, value: number) => void;
   onKnobReset?: (knob: MixerKnobKey) => void;
+  liveJamEnabled?: boolean;
+  manualCrossfader?: number | null;
+  crossfaderMode?: LiveCrossfaderMode;
+  crossfaderPunched?: boolean;
+  onCrossfaderChange?: (val: number) => void;
+  onCrossfaderReset?: () => void;
+  onCrossfaderModeChange?: (mode: LiveCrossfaderMode) => void;
 }
 
 function formatCountdown(sec: number | null): string {
@@ -237,10 +245,19 @@ export const DjMixerCenter: React.FC<Props> = ({
   heldKnobs,
   onKnobChange,
   onKnobReset,
+  liveJamEnabled = false,
+  manualCrossfader = null,
+  crossfaderMode = 'cut',
+  crossfaderPunched = false,
+  onCrossfaderChange,
+  onCrossfaderReset,
+  onCrossfaderModeChange,
 }) => {
   const { t } = useI18n();
   const vuARefs = useRef<Array<HTMLDivElement | null>>([]);
   const vuBRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const xfTrackRef = useRef<HTMLDivElement | null>(null);
+  const [xfDragging, setXfDragging] = useState(false);
   const levelARef = useRef(deckState.deckA.levelWeight);
   const levelBRef = useRef(deckState.deckB.levelWeight);
 
@@ -278,7 +295,18 @@ export const DjMixerCenter: React.FC<Props> = ({
   }, [metricsRef]);
 
   const activeTr = deckState.activeTransition;
-  const xfPercent = ((deckState.crossfader + 1) * 0.5) * 100;
+  const isManualXf = manualCrossfader !== null && manualCrossfader !== undefined;
+  const effectiveXf = isManualXf ? manualCrossfader : deckState.crossfader;
+  const xfPercent = ((effectiveXf + 1) * 0.5) * 100;
+  const autoXfPercent = ((deckState.crossfader + 1) * 0.5) * 100;
+
+  const updateCrossfaderFromClientX = (clientX: number) => {
+    if (!onCrossfaderChange || !xfTrackRef.current) return;
+    const rect = xfTrackRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    onCrossfaderChange(ratio * 2 - 1);
+  };
   const activeEntryAtSwap = Boolean(
     activeTr?.track_b_entry_mode && activeTr.track_b_entry_mode !== 'transition_start',
   );
@@ -595,28 +623,147 @@ export const DjMixerCenter: React.FC<Props> = ({
       </div>
 
       {/* Horizontal Crossfader */}
-      <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-3 py-2">
-        <div className="mb-1 flex items-center justify-between gap-2 text-[9px] font-black tracking-widest">
+      <div
+        title={t('live.crossfaderTitle')}
+        className={`rounded-xl border px-3 py-2 transition-colors ${
+          isManualXf || xfDragging || crossfaderPunched
+            ? liveJamEnabled
+              ? crossfaderMode === 'cut'
+                ? 'border-rose-500/60 bg-rose-950/20'
+                : 'border-fuchsia-500/60 bg-fuchsia-950/20'
+              : 'border-sky-500/45 bg-zinc-900/75'
+            : 'border-zinc-800/80 bg-zinc-900/60'
+        }`}
+      >
+        <div className="mb-1 flex items-center justify-between gap-1.5 text-[9px] font-black tracking-widest">
           <span className="text-cyan-400">DECK A</span>
-          <span className="flex items-center gap-1.5 text-zinc-500">
+          <span className="flex flex-wrap items-center justify-center gap-1 text-zinc-500">
             <span>CROSSFADER</span>
-            {activeTr && activeXfInfo && hasCustomXf && (
-              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[8px] font-bold tracking-normal text-amber-300">
-                {activeXfInfo.effSpeed.toUpperCase()} / {activeXfInfo.resolvedCurve.replace('_', ' ').toUpperCase()}
+            <span className="rounded border border-zinc-700/80 bg-zinc-950 px-1 font-mono text-[7px] text-zinc-400">
+              B
+            </span>
+            {onCrossfaderModeChange && (
+              <span
+                className="inline-flex overflow-hidden rounded border border-zinc-700/80 bg-zinc-950 p-0.5 text-[7px] font-black tracking-wider"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={() => onCrossfaderModeChange('cut')}
+                  className={`rounded px-1.5 py-0.5 transition-colors ${
+                    crossfaderMode === 'cut'
+                      ? liveJamEnabled
+                        ? 'bg-rose-500/35 text-rose-200'
+                        : 'bg-zinc-700 text-zinc-100'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  CUT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onCrossfaderModeChange('wash')}
+                  className={`rounded px-1.5 py-0.5 transition-colors ${
+                    crossfaderMode === 'wash'
+                      ? liveJamEnabled
+                        ? 'bg-fuchsia-500/35 text-fuchsia-200'
+                        : 'bg-zinc-700 text-zinc-100'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  WASH
+                </button>
               </span>
+            )}
+            {isManualXf ? (
+              <>
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[7px] font-black tracking-normal ${
+                    liveJamEnabled
+                      ? crossfaderMode === 'cut'
+                        ? 'bg-rose-500/30 text-rose-200 ring-1 ring-rose-400/40'
+                        : 'bg-fuchsia-500/30 text-fuchsia-200 ring-1 ring-fuchsia-400/40'
+                      : 'bg-zinc-800 text-sky-300 ring-1 ring-sky-400/30'
+                  }`}
+                >
+                  {liveJamEnabled
+                    ? crossfaderMode === 'cut'
+                      ? 'LIVE CUT'
+                      : 'LIVE WASH'
+                    : t('live.crossfaderFakeBadge')}
+                </span>
+                {onCrossfaderReset && (
+                  <button
+                    type="button"
+                    onClick={onCrossfaderReset}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="rounded border border-zinc-600 bg-zinc-800 px-1.5 py-0.5 font-mono text-[7px] font-bold tracking-normal text-zinc-200 hover:border-cyan-400 hover:text-cyan-200"
+                  >
+                    {t('live.crossfaderAutoBtn')}
+                  </button>
+                )}
+              </>
+            ) : (
+              activeTr &&
+              activeXfInfo &&
+              hasCustomXf && (
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[8px] font-bold tracking-normal text-amber-300">
+                  {activeXfInfo.effSpeed.toUpperCase()} / {activeXfInfo.resolvedCurve.replace('_', ' ').toUpperCase()}
+                </span>
+              )
             )}
           </span>
           <span className="text-fuchsia-400">DECK B</span>
         </div>
-        <div className="relative h-6 flex items-center">
+        <div
+          ref={xfTrackRef}
+          onPointerDown={(e) => {
+            if (!onCrossfaderChange) return;
+            e.preventDefault();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+            setXfDragging(true);
+            updateCrossfaderFromClientX(e.clientX);
+          }}
+          onPointerMove={(e) => {
+            if (!xfDragging) return;
+            updateCrossfaderFromClientX(e.clientX);
+          }}
+          onPointerUp={() => setXfDragging(false)}
+          onPointerCancel={() => setXfDragging(false)}
+          onLostPointerCapture={() => setXfDragging(false)}
+          onDoubleClick={(e) => {
+            e.preventDefault();
+            onCrossfaderReset?.();
+          }}
+          className="touch-none relative flex h-6 cursor-ew-resize items-center select-none"
+        >
           {/* Rail */}
           <div className="h-1.5 w-full rounded-full bg-zinc-950 border border-zinc-800" />
           {/* Center tick */}
           <div className="pointer-events-none absolute left-1/2 top-1 bottom-1 w-0.5 -translate-x-1/2 bg-zinc-600" />
+          {/* Ghost auto choreography position when manually overridden */}
+          {isManualXf && (
+            <div
+              className="pointer-events-none absolute top-1 bottom-1 w-1 -translate-x-1/2 rounded-full bg-cyan-400/50"
+              style={{ left: `${Math.max(4, Math.min(96, autoXfPercent)).toFixed(1)}%` }}
+            />
+          )}
           {/* Handle */}
           <div
-            className={`absolute top-0.5 bottom-0.5 w-5 -translate-x-1/2 rounded border border-zinc-300 bg-gradient-to-b from-zinc-100 via-zinc-300 to-zinc-500 shadow-[0_0_12px_rgba(255,255,255,0.35)] transition-[left] ${
-              isSnapCrossfader ? 'duration-0' : 'duration-75'
+            className={`pointer-events-none absolute top-0.5 bottom-0.5 w-5 -translate-x-1/2 rounded border bg-gradient-to-b from-zinc-100 via-zinc-300 to-zinc-500 transition-[left] ${
+              xfDragging || crossfaderPunched || isSnapCrossfader ? 'duration-0' : 'duration-75'
+            } ${
+              isManualXf || xfDragging || crossfaderPunched
+                ? liveJamEnabled
+                  ? crossfaderMode === 'cut'
+                    ? 'border-rose-300 shadow-[0_0_14px_rgba(251,113,133,0.75)]'
+                    : 'border-fuchsia-300 shadow-[0_0_14px_rgba(232,121,249,0.75)]'
+                  : 'border-sky-300 shadow-[0_0_12px_rgba(56,189,248,0.55)]'
+                : 'border-zinc-300 shadow-[0_0_12px_rgba(255,255,255,0.35)]'
             }`}
             style={{ left: `${Math.max(4, Math.min(96, xfPercent)).toFixed(1)}%` }}
           >

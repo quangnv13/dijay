@@ -1,5 +1,7 @@
 import type { FxPadKey, SamplerPadKey } from './choreography';
 
+export type LiveCrossfaderMode = 'cut' | 'wash';
+
 export const BUILTIN_SAMPLER_PAD_WAVS: Partial<Record<SamplerPadKey, string>> = {
   reggae_horn: 'vocal_hey_short.wav',
   siren: 'siren_riser_keo4.wav',
@@ -29,20 +31,24 @@ export class LiveAudioPerformanceEngine {
   private inputNode: GainNode;
   private outputNode: GainNode;
 
-  // Master insert chain (dry music): 3-Band Isolator EQ -> Master Sweep Filter -> Gate Gain
+  // Master insert chain (dry music): 3-Band Isolator EQ -> Master Sweep Filter -> Gate Gain -> Crossfader Wash HPF -> Crossfader Post-Fader Gain
   private lowKillFilter: BiquadFilterNode;
   private eqMidFilter: BiquadFilterNode;
   private eqHighFilter: BiquadFilterNode;
   private masterFilter: BiquadFilterNode;
   private gateGain: GainNode;
+  private xfWashHpf: BiquadFilterNode;
+  private crossfaderGain: GainNode;
 
   // Parallel FX sends
   private echoSend: GainNode;
+  private xfWashEchoSend: GainNode;
   private echoDelay: DelayNode;
   private echoFeedback: GainNode;
   private echoTone: BiquadFilterNode;
 
   private reverbSend: GainNode;
+  private xfWashReverbSend: GainNode;
   private reverbConvolver: ConvolverNode;
 
   // Parallel one-shot sampler bus
@@ -92,9 +98,20 @@ export class LiveAudioPerformanceEngine {
     this.gateGain = ctx.createGain();
     this.gateGain.gain.value = 1.0;
 
+    this.xfWashHpf = ctx.createBiquadFilter();
+    this.xfWashHpf.type = 'allpass';
+    this.xfWashHpf.frequency.value = 1000;
+    this.xfWashHpf.Q.value = 1.0;
+
+    this.crossfaderGain = ctx.createGain();
+    this.crossfaderGain.gain.value = 1.0;
+
     // 2. Parallel BPM-synced Dub Echo bus
     this.echoSend = ctx.createGain();
     this.echoSend.gain.value = 0;
+
+    this.xfWashEchoSend = ctx.createGain();
+    this.xfWashEchoSend.gain.value = 0;
 
     this.echoDelay = ctx.createDelay(2.0);
     this.echoDelay.delayTime.value = 0.33;
@@ -111,6 +128,9 @@ export class LiveAudioPerformanceEngine {
     this.reverbSend = ctx.createGain();
     this.reverbSend.gain.value = 0;
 
+    this.xfWashReverbSend = ctx.createGain();
+    this.xfWashReverbSend.gain.value = 0;
+
     this.reverbConvolver = ctx.createConvolver();
     this.reverbConvolver.buffer = this.createClubImpulse(2.2, 2.8);
 
@@ -125,19 +145,25 @@ export class LiveAudioPerformanceEngine {
     this.eqMidFilter.connect(this.eqHighFilter);
     this.eqHighFilter.connect(this.masterFilter);
     this.masterFilter.connect(this.gateGain);
-    this.gateGain.connect(this.outputNode);
+    this.gateGain.connect(this.xfWashHpf);
+    this.xfWashHpf.connect(this.crossfaderGain);
+    this.crossfaderGain.connect(this.outputNode);
 
-    // Parallel Echo loop
+    // Parallel Echo loop (pre-crossfader so Echo tails ring out on Post-Fader Cut!)
     this.masterFilter.connect(this.echoSend);
     this.echoSend.connect(this.echoDelay);
+    this.masterFilter.connect(this.xfWashEchoSend);
+    this.xfWashEchoSend.connect(this.echoDelay);
     this.echoDelay.connect(this.echoTone);
     this.echoTone.connect(this.echoFeedback);
     this.echoFeedback.connect(this.echoDelay);
     this.echoTone.connect(this.outputNode);
 
-    // Parallel Reverb
+    // Parallel Reverb (pre-crossfader so Reverb tails ring out on Post-Fader Cut!)
     this.masterFilter.connect(this.reverbSend);
     this.reverbSend.connect(this.reverbConvolver);
+    this.masterFilter.connect(this.xfWashReverbSend);
+    this.xfWashReverbSend.connect(this.reverbConvolver);
     this.reverbConvolver.connect(this.outputNode);
 
     // Parallel Sampler Bus
@@ -647,6 +673,80 @@ export class LiveAudioPerformanceEngine {
     }
   }
 
+  /**
+   * Live Crossfader performance DSP (Post-Fader Cut or Tension/Release Wash).
+   * Strictly active ONLY when DJ Live (`this.enabled`) is true; otherwise forced to unity bypass.
+   */
+  public setCrossfaderPerformance(cutAmount: number, mode: LiveCrossfaderMode): void {
+    const now = this.ctx.currentTime;
+    const clamped = Math.max(0, Math.min(1, cutAmount));
+
+    if (!this.enabled || clamped <= 0.015) {
+      this.crossfaderGain.gain.cancelScheduledValues(now);
+      this.crossfaderGain.gain.setTargetAtTime(1.0, now, 0.008);
+
+      this.xfWashEchoSend.gain.cancelScheduledValues(now);
+      this.xfWashEchoSend.gain.setTargetAtTime(0.0, now, 0.02);
+
+      this.xfWashReverbSend.gain.cancelScheduledValues(now);
+      this.xfWashReverbSend.gain.setTargetAtTime(0.0, now, 0.02);
+
+      if (this.xfWashHpf.type !== 'allpass') {
+        this.xfWashHpf.frequency.cancelScheduledValues(now);
+        this.xfWashHpf.Q.cancelScheduledValues(now);
+        this.xfWashHpf.type = 'allpass';
+        this.xfWashHpf.frequency.setTargetAtTime(1000, now, 0.015);
+        this.xfWashHpf.Q.setTargetAtTime(1.0, now, 0.015);
+      }
+      return;
+    }
+
+    if (mode === 'cut') {
+      // Sharp turntablist post-fader cut: full dry up to 12%, snappy cut to silence by 65%
+      let dryGain = 1.0;
+      if (clamped >= 0.65) {
+        dryGain = 0.0;
+      } else if (clamped > 0.12) {
+        const t = (clamped - 0.12) / (0.65 - 0.12);
+        dryGain = Math.cos(t * Math.PI * 0.5);
+      }
+
+      this.crossfaderGain.gain.cancelScheduledValues(now);
+      this.crossfaderGain.gain.setTargetAtTime(dryGain, now, 0.006);
+
+      this.xfWashEchoSend.gain.cancelScheduledValues(now);
+      this.xfWashEchoSend.gain.setTargetAtTime(0.0, now, 0.015);
+
+      this.xfWashReverbSend.gain.cancelScheduledValues(now);
+      this.xfWashReverbSend.gain.setTargetAtTime(0.0, now, 0.015);
+
+      if (this.xfWashHpf.type !== 'allpass') {
+        this.xfWashHpf.frequency.cancelScheduledValues(now);
+        this.xfWashHpf.type = 'allpass';
+      }
+      return;
+    }
+
+    // 'wash' mode: pull dry music back while sweeping HPF + pumping parallel Echo/Reverb wash
+    const dryGain = Math.max(0.08, Math.pow(1 - clamped, 1.35));
+    const hpfFreq = 65 * Math.pow(2400 / 65, clamped);
+
+    this.crossfaderGain.gain.cancelScheduledValues(now);
+    this.crossfaderGain.gain.setTargetAtTime(dryGain, now, 0.015);
+
+    this.xfWashHpf.frequency.cancelScheduledValues(now);
+    this.xfWashHpf.Q.cancelScheduledValues(now);
+    this.xfWashHpf.type = 'highpass';
+    this.xfWashHpf.frequency.setTargetAtTime(hpfFreq, now, 0.02);
+    this.xfWashHpf.Q.setTargetAtTime(1.0 + clamped * 1.6, now, 0.02);
+
+    this.xfWashEchoSend.gain.cancelScheduledValues(now);
+    this.xfWashEchoSend.gain.setTargetAtTime(clamped * 0.58, now, 0.02);
+
+    this.xfWashReverbSend.gain.cancelScheduledValues(now);
+    this.xfWashReverbSend.gain.setTargetAtTime(clamped * 0.72, now, 0.025);
+  }
+
   public stopAllSamples(): void {
     this.heldKeys.clear();
     for (const key of Array.from(this.activeVoices.keys())) {
@@ -681,11 +781,24 @@ export class LiveAudioPerformanceEngine {
     this.gateGain.gain.cancelScheduledValues(now);
     this.gateGain.gain.setTargetAtTime(1.0, now, 0.015);
 
+    this.crossfaderGain.gain.cancelScheduledValues(now);
+    this.crossfaderGain.gain.setTargetAtTime(1.0, now, 0.01);
+
+    this.xfWashHpf.frequency.cancelScheduledValues(now);
+    this.xfWashHpf.Q.cancelScheduledValues(now);
+    this.xfWashHpf.type = 'allpass';
+
     this.echoSend.gain.cancelScheduledValues(now);
     this.echoSend.gain.setTargetAtTime(0.0, now, 0.02);
 
+    this.xfWashEchoSend.gain.cancelScheduledValues(now);
+    this.xfWashEchoSend.gain.setTargetAtTime(0.0, now, 0.02);
+
     this.reverbSend.gain.cancelScheduledValues(now);
     this.reverbSend.gain.setTargetAtTime(0.0, now, 0.02);
+
+    this.xfWashReverbSend.gain.cancelScheduledValues(now);
+    this.xfWashReverbSend.gain.setTargetAtTime(0.0, now, 0.02);
   }
 
   public dispose(): void {

@@ -46,7 +46,7 @@ import {
   type LiveDeckState,
   type SamplerPadKey,
 } from '../live/choreography';
-import { LiveAudioPerformanceEngine } from '../live/liveAudioEngine';
+import { LiveAudioPerformanceEngine, type LiveCrossfaderMode } from '../live/liveAudioEngine';
 import { buildLookaheadBins, type StageAudioEnvelope } from '../stage/envelope';
 import { STAGE_PALETTES } from '../stage/palettes';
 import { StageSyncClient } from '../stage/sync';
@@ -68,6 +68,11 @@ const VIS_MODES: Array<{ id: VisualizerMode; label: string }> = [
   { id: 'nebula', label: 'Club Nebula' },
   { id: 'vortex', label: 'Cyber Vortex' },
 ];
+
+function computeCrossfaderCutAmount(manualVal: number, autoVal: number): number {
+  const denom = Math.max(0.75, 1 + Math.abs(autoVal));
+  return Math.max(0, Math.min(1, Math.abs(manualVal - autoVal) / denom));
+}
 
 function formatTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -114,6 +119,9 @@ export const LiveDeckPage: React.FC<Props> = ({
     low: false,
     filter: false,
   });
+  const [manualCrossfader, setManualCrossfader] = useState<number | null>(null);
+  const [crossfaderMode, setCrossfaderMode] = useState<LiveCrossfaderMode>('cut');
+  const [crossfaderPunched, setCrossfaderPunched] = useState(false);
   const [stageRemoteOpen, setStageRemoteOpen] = useState(false);
   const [stageEnvelopeReady, setStageEnvelopeReady] = useState(false);
   const [stageRemoteState, setStageRemoteState] = useState<Partial<StageConfig>>({
@@ -158,6 +166,14 @@ export const LiveDeckPage: React.FC<Props> = ({
   });
   const heldKnobKeysRef = useRef<Set<MixerKnobKey>>(new Set());
   const arrowHeldRef = useRef<{ up: boolean; down: boolean }>({ up: false, down: false });
+  const manualCrossfaderRef = useRef<number | null>(null);
+  const crossfaderModeRef = useRef<LiveCrossfaderMode>('cut');
+  const crossfaderPunchHeldRef = useRef<boolean>(false);
+  const crossfaderArrowHeldRef = useRef<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+  const lastActiveTrackIndexRef = useRef<number | null>(null);
   const burstSignalRef = useRef<number>(0);
 
   const [deckAControl, setDeckAControl] = useState<DeckPlatterControl>({ spinDir: 0, stopped: false });
@@ -370,12 +386,66 @@ export const LiveDeckPage: React.FC<Props> = ({
     liveEngineRef.current?.setMasterFilter(0);
   }, []);
 
+  const syncCrossfaderAudio = useCallback((manualVal: number | null, autoVal: number) => {
+    if (manualVal === null || !liveJamEnabledRef.current) {
+      liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
+      return;
+    }
+    const cut = computeCrossfaderCutAmount(manualVal, autoVal);
+    liveEngineRef.current?.setCrossfaderPerformance(cut, crossfaderModeRef.current);
+  }, []);
+
+  const resetCrossfaderToAuto = useCallback(() => {
+    const hadManual =
+      manualCrossfaderRef.current !== null ||
+      crossfaderPunchHeldRef.current ||
+      crossfaderArrowHeldRef.current.left ||
+      crossfaderArrowHeldRef.current.right;
+    manualCrossfaderRef.current = null;
+    crossfaderPunchHeldRef.current = false;
+    crossfaderArrowHeldRef.current = { left: false, right: false };
+    if (hadManual) {
+      setManualCrossfader(null);
+      setCrossfaderPunched(false);
+    }
+    liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
+  }, []);
+
+  const applyCrossfaderValue = useCallback(
+    (rawVal: number) => {
+      const clamped = Math.max(-1, Math.min(1, rawVal));
+      manualCrossfaderRef.current = clamped;
+      setManualCrossfader(clamped);
+      if (liveJamEnabledRef.current) {
+        ensureAudioGraph();
+        syncCrossfaderAudio(clamped, deckStateRef.current.crossfader);
+      } else {
+        liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
+      }
+    },
+    [ensureAudioGraph, syncCrossfaderAudio],
+  );
+
+  const handleCrossfaderModeChange = useCallback(
+    (mode: LiveCrossfaderMode) => {
+      crossfaderModeRef.current = mode;
+      setCrossfaderMode(mode);
+      if (liveJamEnabledRef.current && manualCrossfaderRef.current !== null) {
+        ensureAudioGraph();
+        syncCrossfaderAudio(manualCrossfaderRef.current, deckStateRef.current.crossfader);
+      }
+    },
+    [ensureAudioGraph, syncCrossfaderAudio],
+  );
+
   const toggleLiveJam = useCallback(() => {
     ensureAudioGraph();
     setLiveJamEnabled((prev) => {
       const next = !prev;
       liveJamEnabledRef.current = next;
       liveEngineRef.current?.setEnabled(next);
+      // Always pull crossfader back to AUTO on toggle so stale fake drags never surprise-cut audio
+      resetCrossfaderToAuto();
       if (!next) {
         manualKnobsRef.current = { hi: 0, mid: 0, low: 0, filter: 0 };
         setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
@@ -384,7 +454,7 @@ export const LiveDeckPage: React.FC<Props> = ({
       }
       return next;
     });
-  }, [ensureAudioGraph]);
+  }, [ensureAudioGraph, resetCrossfaderToAuto]);
 
   const handleLiveFilterChange = useCallback(
     (val: number) => {
@@ -414,7 +484,8 @@ export const LiveDeckPage: React.FC<Props> = ({
     setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
     setLiveFilter(0);
     setLiveLowKill(false);
-  }, []);
+    resetCrossfaderToAuto();
+  }, [resetCrossfaderToAuto]);
 
   // Sync audio element volume & mute
   useEffect(() => {
@@ -592,6 +663,23 @@ export const LiveDeckPage: React.FC<Props> = ({
         }
       }
 
+      // Smooth 60fps crossfader sliding while holding ArrowLeft / ArrowRight
+      const xfArrowDir =
+        (crossfaderArrowHeldRef.current.right ? 1 : 0) -
+        (crossfaderArrowHeldRef.current.left ? 1 : 0);
+      if (xfArrowDir !== 0) {
+        const XF_SLIDE_SPEED = 2.4; // -1..+1 in ~0.83s
+        const baseVal =
+          manualCrossfaderRef.current !== null
+            ? manualCrossfaderRef.current
+            : deckStateRef.current.crossfader;
+        const nextXf = Math.max(-1, Math.min(1, baseVal + xfArrowDir * dt * XF_SLIDE_SPEED));
+        if (manualCrossfaderRef.current === null || Math.abs(nextXf - manualCrossfaderRef.current) > 1e-4) {
+          manualCrossfaderRef.current = nextXf;
+          setManualCrossfader(nextXf);
+        }
+      }
+
       const audioEl = audioRef.current;
       const t =
         pendingSeekRef.current !== null
@@ -609,6 +697,32 @@ export const LiveDeckPage: React.FC<Props> = ({
         extBoosts,
       );
       deckStateRef.current = nextState;
+
+      // Auto-reset crossfader back to choreography state whenever advancing to another track
+      if (
+        lastActiveTrackIndexRef.current !== null &&
+        lastActiveTrackIndexRef.current !== nextState.activeTrackIndex
+      ) {
+        if (manualCrossfaderRef.current !== null || crossfaderPunchHeldRef.current) {
+          manualCrossfaderRef.current = null;
+          crossfaderPunchHeldRef.current = false;
+          crossfaderArrowHeldRef.current = { left: false, right: false };
+          setManualCrossfader(null);
+          setCrossfaderPunched(false);
+          liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
+        }
+      }
+      lastActiveTrackIndexRef.current = nextState.activeTrackIndex;
+
+      // Keep Live Crossfader DSP synced (strictly only when DJ Live is ON)
+      if (manualCrossfaderRef.current !== null) {
+        if (liveJamEnabledRef.current) {
+          const cut = computeCrossfaderCutAmount(manualCrossfaderRef.current, nextState.crossfader);
+          liveEngineRef.current?.setCrossfaderPerformance(cut, crossfaderModeRef.current);
+        } else {
+          liveEngineRef.current?.setCrossfaderPerformance(0, crossfaderModeRef.current);
+        }
+      }
 
       if (now - lastUiUpdate >= 55 || hasBoost) {
         lastUiUpdate = now;
@@ -710,8 +824,10 @@ export const LiveDeckPage: React.FC<Props> = ({
       manualExtendedFxBoostsRef.current,
     );
     deckStateRef.current = st;
+    lastActiveTrackIndexRef.current = st.activeTrackIndex;
+    resetCrossfaderToAuto();
     setDeckState(st);
-  }, []);
+  }, [resetCrossfaderToAuto]);
 
   const jumpNextTransition = useCallback(() => {
     const pl = payloadRef.current;
@@ -845,9 +961,13 @@ export const LiveDeckPage: React.FC<Props> = ({
       setHeldKnobMap({ hi: false, mid: false, low: false, filter: false });
     }
     arrowHeldRef.current = { up: false, down: false };
+    crossfaderArrowHeldRef.current = { left: false, right: false };
+    if (crossfaderPunchHeldRef.current) {
+      resetCrossfaderToAuto();
+    }
     setDeckAControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
     setDeckBControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
-  }, [releasePad, releaseSampler, releaseExtFx]);
+  }, [releasePad, releaseSampler, releaseExtFx, resetCrossfaderToAuto]);
 
   // One-shot trigger for MixCueNotification quick-tap badge
   const triggerPadOneShot = useCallback(
@@ -990,6 +1110,38 @@ export const LiveDeckPage: React.FC<Props> = ({
           }
           return;
         }
+      } else if (e.code === 'ArrowLeft' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        crossfaderArrowHeldRef.current.left = true;
+        if (!e.repeat) {
+          const base =
+            manualCrossfaderRef.current !== null
+              ? manualCrossfaderRef.current
+              : deckStateRef.current.crossfader;
+          applyCrossfaderValue(base - 0.12);
+        }
+        return;
+      } else if (e.code === 'ArrowRight' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        crossfaderArrowHeldRef.current.right = true;
+        if (!e.repeat) {
+          const base =
+            manualCrossfaderRef.current !== null
+              ? manualCrossfaderRef.current
+              : deckStateRef.current.crossfader;
+          applyCrossfaderValue(base + 0.12);
+        }
+        return;
+      } else if (e.code === 'KeyB' || e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        if (!e.repeat && !crossfaderPunchHeldRef.current) {
+          crossfaderPunchHeldRef.current = true;
+          setCrossfaderPunched(true);
+          const autoVal = deckStateRef.current.crossfader;
+          const punchTarget = autoVal <= 0 ? 1 : -1;
+          applyCrossfaderValue(punchTarget);
+        }
+        return;
       } else if (
         (e.code === 'Backspace' || e.code === 'Delete' || e.key === 'Backspace') &&
         heldKnobKeysRef.current.size > 0
@@ -1027,6 +1179,7 @@ export const LiveDeckPage: React.FC<Props> = ({
         setDeckAControl({ spinDir: 0, stopped: false });
         setDeckBControl({ spinDir: 0, stopped: false });
         resetAllKnobs();
+        resetCrossfaderToAuto();
         if (liveJamEnabledRef.current) {
           handleStopLiveFx();
         }
@@ -1075,6 +1228,20 @@ export const LiveDeckPage: React.FC<Props> = ({
         arrowHeldRef.current.down = false;
         return;
       }
+      if (e.code === 'ArrowLeft' || e.key === 'ArrowLeft') {
+        crossfaderArrowHeldRef.current.left = false;
+        return;
+      }
+      if (e.code === 'ArrowRight' || e.key === 'ArrowRight') {
+        crossfaderArrowHeldRef.current.right = false;
+        return;
+      }
+      if (e.code === 'KeyB' || e.key === 'b' || e.key === 'B') {
+        if (crossfaderPunchHeldRef.current) {
+          resetCrossfaderToAuto();
+        }
+        return;
+      }
       const deckAction = resolveDeckActionFromEvent(e);
       if (deckAction && deckAction.action !== 'stop') {
         setDeckSpin(deckAction.deck, 0);
@@ -1103,7 +1270,10 @@ export const LiveDeckPage: React.FC<Props> = ({
         heldExtendedFxRef.current.size > 0 ||
         heldKnobKeysRef.current.size > 0 ||
         arrowHeldRef.current.up ||
-        arrowHeldRef.current.down
+        arrowHeldRef.current.down ||
+        crossfaderPunchHeldRef.current ||
+        crossfaderArrowHeldRef.current.left ||
+        crossfaderArrowHeldRef.current.right
       ) {
         releaseAllHeld();
       } else {
@@ -1151,6 +1321,8 @@ export const LiveDeckPage: React.FC<Props> = ({
     applyKnobValue,
     resetKnob,
     resetAllKnobs,
+    applyCrossfaderValue,
+    resetCrossfaderToAuto,
   ]);
 
   const totalDuration = duration || payload?.duration_sec || 1;
@@ -1607,6 +1779,13 @@ export const LiveDeckPage: React.FC<Props> = ({
           heldKnobs={heldKnobMap}
           onKnobChange={applyKnobValue}
           onKnobReset={resetKnob}
+          liveJamEnabled={liveJamEnabled}
+          manualCrossfader={manualCrossfader}
+          crossfaderMode={crossfaderMode}
+          crossfaderPunched={crossfaderPunched}
+          onCrossfaderChange={applyCrossfaderValue}
+          onCrossfaderReset={resetCrossfaderToAuto}
+          onCrossfaderModeChange={handleCrossfaderModeChange}
         />
 
         <JogWheelDeck
