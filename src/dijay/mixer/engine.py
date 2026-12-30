@@ -7,6 +7,7 @@ import math
 import os
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1175,19 +1176,39 @@ def _stretch_ramp_plus_sa(
             k += 1
         in_ext.append(n_solo + next_sa_in_samples)
         out_ext.append(total_out)
-        comb_stretched = {
-            name: time_stretch_timemap(
-                buf,
-                in_anchor_frames=in_ext,
-                out_anchor_frames=out_ext,
-                total_out_frames=total_out,
-                sr=sr,
-                fine=True,
-                centre_focus=True,
-                fade_tail=False,
-            )
-            for name, buf in stems_comb.items()
-        }
+        items = list(stems_comb.items())
+        if len(items) <= 1:
+            comb_stretched = {
+                name: time_stretch_timemap(
+                    buf,
+                    in_anchor_frames=in_ext,
+                    out_anchor_frames=out_ext,
+                    total_out_frames=total_out,
+                    sr=sr,
+                    fine=True,
+                    centre_focus=True,
+                    fade_tail=False,
+                )
+                for name, buf in items
+            }
+        else:
+            max_workers = min(len(items), max(1, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    name: pool.submit(
+                        time_stretch_timemap,
+                        buf,
+                        in_anchor_frames=in_ext,
+                        out_anchor_frames=out_ext,
+                        total_out_frames=total_out,
+                        sr=sr,
+                        fine=True,
+                        centre_focus=True,
+                        fade_tail=False,
+                    )
+                    for name, buf in items
+                }
+                comb_stretched = {name: fut.result() for name, fut in futures.items()}
 
     solo_stems = {k: v[:, :solo_out_frames].copy() for k, v in comb_stretched.items()}
     sa_st = {k: v[:, solo_out_frames:].copy() for k, v in comb_stretched.items()}
@@ -1456,32 +1477,74 @@ def render_full_mix(
             raise ValueError(f"target_bpm must be > 0, got {tr.target_bpm}")
         validate_bpm_stretch(float(analyses[tr.track_a_id].bpm), float(tr.target_bpm), settings=cfg)
         validate_bpm_stretch(float(analyses[tr.track_b_id].bpm), float(tr.target_bpm), settings=cfg)
-        ca, ba = _calibrate_cue_and_bpm(
-            paths,
-            proj_state,
-            tr.track_a_id,
-            analyses[tr.track_a_id],
-            tr.cue_out_bar,
-            total_samples[tr.track_a_id],
-            tr.transition_bars,
-            sr,
-            label="cue_out_bar",
-        )
-        cb, bb = _calibrate_cue_and_bpm(
-            paths,
-            proj_state,
-            tr.track_b_id,
-            analyses[tr.track_b_id],
-            tr.cue_in_bar,
-            total_samples[tr.track_b_id],
-            tr.transition_bars,
-            sr,
-            label="cue_in_bar",
-        )
-        cue_out_a.append(ca)
-        eff_bpm_a.append(ba)
-        cue_in_b.append(cb)
-        eff_bpm_b.append(bb)
+
+    if len(plan.transitions) <= 1:
+        for tr in plan.transitions:
+            ca, ba = _calibrate_cue_and_bpm(
+                paths,
+                proj_state,
+                tr.track_a_id,
+                analyses[tr.track_a_id],
+                tr.cue_out_bar,
+                total_samples[tr.track_a_id],
+                tr.transition_bars,
+                sr,
+                label="cue_out_bar",
+            )
+            cb, bb = _calibrate_cue_and_bpm(
+                paths,
+                proj_state,
+                tr.track_b_id,
+                analyses[tr.track_b_id],
+                tr.cue_in_bar,
+                total_samples[tr.track_b_id],
+                tr.transition_bars,
+                sr,
+                label="cue_in_bar",
+            )
+            cue_out_a.append(ca)
+            eff_bpm_a.append(ba)
+            cue_in_b.append(cb)
+            eff_bpm_b.append(bb)
+    else:
+        cal_workers = min(len(plan.transitions) * 2, max(2, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=cal_workers) as cal_pool:
+            cal_futs = [
+                (
+                    cal_pool.submit(
+                        _calibrate_cue_and_bpm,
+                        paths,
+                        proj_state,
+                        tr.track_a_id,
+                        analyses[tr.track_a_id],
+                        tr.cue_out_bar,
+                        total_samples[tr.track_a_id],
+                        tr.transition_bars,
+                        sr,
+                        label="cue_out_bar",
+                    ),
+                    cal_pool.submit(
+                        _calibrate_cue_and_bpm,
+                        paths,
+                        proj_state,
+                        tr.track_b_id,
+                        analyses[tr.track_b_id],
+                        tr.cue_in_bar,
+                        total_samples[tr.track_b_id],
+                        tr.transition_bars,
+                        sr,
+                        label="cue_in_bar",
+                    ),
+                )
+                for tr in plan.transitions
+            ]
+            for fa, fb in cal_futs:
+                ca, ba = fa.result()
+                cb, bb = fb.result()
+                cue_out_a.append(ca)
+                eff_bpm_a.append(ba)
+                cue_in_b.append(cb)
+                eff_bpm_b.append(bb)
 
     for idx_tr in range(1, len(plan.transitions)):
         prev_tr = plan.transitions[idx_tr - 1]
@@ -1599,6 +1662,89 @@ def render_full_mix(
                         resolved_plan_samplers.add(ev_idx)
 
             n_tracks = len(plan.track_order)
+            n_transitions = max(0, n_tracks - 1)
+
+            def _prepare_track_b_stems(tr_idx: int) -> tuple[dict[str, np.ndarray], np.ndarray | None]:
+                tr_p = plan.transitions[tr_idx]
+                tid_bp = tr_p.track_b_id
+                bpm_bp = eff_bpm_b[tr_idx]
+                target_bpm_p = float(tr_p.target_bpm)
+                rate_bp = target_bpm_p / bpm_bp
+
+                b_win_p = _compute_track_b_entry_window(
+                    tr_p, cue_in_b[tr_idx], rate_bp, total_samples[tid_bp], sr
+                )
+                swap_rel_p = int(b_win_p["swap_sample"])
+                is_at_swap_p = bool(b_win_p["is_at_swap"])
+                start_sample_bp = int(b_win_p["start_sample_b"])
+                trans_in_bp = int(b_win_p["trans_in_b"])
+                b_avail_p = int(b_win_p["b_avail"])
+                out_len_bp = int(b_win_p["active_out_len_b"])
+
+                margin_b_out = max(fade_n, int(round(0.05 * sr)))
+                b_solo_avail = max(0, b_avail_p - trans_in_bp)
+                if b_solo_avail > 0:
+                    extra_in_b = min(
+                        b_solo_avail, max(1, int(round((fade_n + margin_b_out) * rate_bp)))
+                    )
+                    extra_out_b = max(1, int(round(extra_in_b / rate_bp)))
+                    keep_tail_n = min(fade_n, extra_out_b)
+                else:
+                    extra_in_b = 0
+                    extra_out_b = 0
+                    keep_tail_n = 0
+
+                stems_b = load_track_stems(
+                    paths,
+                    proj_state,
+                    tid_bp,
+                    start_sample=start_sample_bp,
+                    num_samples=min(b_avail_p, trans_in_bp + extra_in_b),
+                    sr=sr,
+                )
+                sb_target_frames = out_len_bp + extra_out_b
+                sb_st_ext, _ = stretch_stems_to_bpm(
+                    stems_b,
+                    sr,
+                    bpm_bp,
+                    target_bpm_p,
+                    target_frames=sb_target_frames,
+                    fade_tail=False,
+                    settings=cfg,
+                )
+                if keep_tail_n > 0:
+                    sb_active = {k: v[:, :out_len_bp].copy() for k, v in sb_st_ext.items()}
+                    tail_p: np.ndarray | None = _mix_stems_dict(
+                        {
+                            k: v[:, out_len_bp : out_len_bp + keep_tail_n].copy()
+                            for k, v in sb_st_ext.items()
+                        }
+                    )
+                else:
+                    sb_active = {k: v[:, :out_len_bp].copy() for k, v in sb_st_ext.items()}
+                    tail_p = None
+
+                if is_at_swap_p:
+                    pad_zero_b = np.zeros((2, swap_rel_p), dtype=np.float32)
+                    sb_st_p = {
+                        k: np.ascontiguousarray(
+                            np.concatenate([pad_zero_b, v], axis=1), dtype=np.float32
+                        )
+                        for k, v in sb_active.items()
+                    }
+                else:
+                    sb_st_p = sb_active
+                return sb_st_p, tail_p
+
+            prefetch_depth = min(3, n_transitions) if (os.cpu_count() or 1) >= 4 else 0
+            prefetch_pool = (
+                ThreadPoolExecutor(max_workers=prefetch_depth) if prefetch_depth > 0 else None
+            )
+            prefetch_futs: dict[int, Any] = {}
+            if prefetch_pool is not None:
+                for p_idx in range(prefetch_depth):
+                    prefetch_futs[p_idx] = prefetch_pool.submit(_prepare_track_b_stems, p_idx)
+
             for i, tid in enumerate(plan.track_order):
                 ana = analyses[tid]
                 ana_bpm = float(ana.bpm)
@@ -1784,59 +1930,13 @@ def render_full_mix(
                             exit_overlap_tail = None
                             exit_eq_power = False
 
-                    margin_b_out = max(fade_n, int(round(0.05 * sr)))
-                    b_solo_avail = max(0, b_avail - trans_in_b)
-                    if b_solo_avail > 0:
-                        extra_in_b = min(
-                            b_solo_avail, max(1, int(round((fade_n + margin_b_out) * rate_b)))
-                        )
-                        extra_out_b = max(1, int(round(extra_in_b / rate_b)))
-                        keep_tail_n = min(fade_n, extra_out_b)
+                    if i in prefetch_futs:
+                        sb_st, next_entry_tail = prefetch_futs.pop(i).result()
+                        next_p = i + prefetch_depth
+                        if prefetch_pool is not None and next_p < n_transitions:
+                            prefetch_futs[next_p] = prefetch_pool.submit(_prepare_track_b_stems, next_p)
                     else:
-                        extra_in_b = 0
-                        extra_out_b = 0
-                        keep_tail_n = 0
-
-                    stems_b = load_track_stems(
-                        paths,
-                        proj_state,
-                        tid_b,
-                        start_sample=start_sample_b,
-                        num_samples=min(b_avail, trans_in_b + extra_in_b),
-                        sr=sr,
-                    )
-                    sb_target_frames = out_len_b + extra_out_b
-                    sb_st_ext, _ = stretch_stems_to_bpm(
-                        stems_b,
-                        sr,
-                        bpm_b,
-                        target_bpm,
-                        target_frames=sb_target_frames,
-                        fade_tail=False,
-                        settings=cfg,
-                    )
-                    if keep_tail_n > 0:
-                        sb_active = {k: v[:, :out_len_b].copy() for k, v in sb_st_ext.items()}
-                        next_entry_tail: np.ndarray | None = _mix_stems_dict(
-                            {
-                                k: v[:, out_len_b : out_len_b + keep_tail_n].copy()
-                                for k, v in sb_st_ext.items()
-                            }
-                        )
-                    else:
-                        sb_active = {k: v[:, :out_len_b].copy() for k, v in sb_st_ext.items()}
-                        next_entry_tail = None
-
-                    if is_at_swap:
-                        pad_zero_b = np.zeros((2, swap_rel), dtype=np.float32)
-                        sb_st = {
-                            k: np.ascontiguousarray(
-                                np.concatenate([pad_zero_b, v], axis=1), dtype=np.float32
-                            )
-                            for k, v in sb_active.items()
-                        }
-                    else:
-                        sb_st = sb_active
+                        sb_st, next_entry_tail = _prepare_track_b_stems(i)
 
                     next_entry_sec = writer.current_sec
                     trans_res = render_transition(
@@ -1949,6 +2049,8 @@ def render_full_mix(
 
                 timeline.append(track_entry)
 
+            if prefetch_pool is not None:
+                prefetch_pool.shutdown(wait=True)
             writer.flush()
             # Apply clean 15ms outer fade-out on final mix if needed? Keep full mix intact;
             # compute total duration from written frames.
@@ -1956,6 +2058,8 @@ def render_full_mix(
 
         os.replace(tmp_wav, out_wav)
     except Exception:
+        if "prefetch_pool" in locals() and prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=False, cancel_futures=True)
         tmp_wav.unlink(missing_ok=True)
         raise
 

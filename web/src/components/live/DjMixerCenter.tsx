@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles, Zap } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import {
@@ -11,11 +11,24 @@ import {
 } from '../../live/choreography';
 import type { AudioMetrics } from './AudioVisualizerCanvas';
 
+export type MixerKnobKey = 'hi' | 'mid' | 'low' | 'filter';
+
+export const MIXER_KNOB_HOTKEYS: Record<MixerKnobKey, string> = {
+  hi: '9',
+  mid: '0',
+  low: '-',
+  filter: '=',
+};
+
 interface Props {
   deckState: LiveDeckState;
   metricsRef: React.MutableRefObject<AudioMetrics>;
   onPressPad: (key: FxPadKey) => void;
   onReleasePad: (key: FxPadKey) => void;
+  manualKnobs?: Record<MixerKnobKey, number>;
+  heldKnobs?: Record<MixerKnobKey, boolean>;
+  onKnobChange?: (knob: MixerKnobKey, value: number) => void;
+  onKnobReset?: (knob: MixerKnobKey) => void;
 }
 
 function formatCountdown(sec: number | null): string {
@@ -29,11 +42,21 @@ function formatCountdown(sec: number | null): string {
 const RotaryKnob: React.FC<{
   label: string;
   value: number; // -1..+1
+  controlValue?: number; // -1..+1 manual baseline for drag
   accent: 'cyan' | 'fuchsia' | 'amber';
-}> = ({ label, value, accent }) => {
+  hotkey?: string;
+  grabbed?: boolean;
+  title?: string;
+  onChange?: (val: number) => void;
+  onReset?: () => void;
+}> = ({ label, value, controlValue, accent, hotkey, grabbed = false, title, onChange, onReset }) => {
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<{ startY: number; startVal: number } | null>(null);
+
   const clamped = Math.max(-1, Math.min(1, value));
   const deg = clamped * 135;
-  const active = Math.abs(clamped) > 0.08;
+  const active = Math.abs(clamped) > 0.04;
+  const isGrabbed = grabbed || dragging;
 
   const strokeHex =
     accent === 'cyan' ? '#22d3ee' : accent === 'fuchsia' ? '#e879f9' : '#fbbf24';
@@ -43,6 +66,18 @@ const RotaryKnob: React.FC<{
       : accent === 'fuchsia'
       ? 'bg-fuchsia-300'
       : 'bg-amber-300';
+  const grabbedRing =
+    accent === 'cyan'
+      ? 'border-cyan-300 ring-2 ring-cyan-400/70 shadow-[0_0_14px_rgba(34,211,238,0.65)]'
+      : accent === 'fuchsia'
+      ? 'border-fuchsia-300 ring-2 ring-fuchsia-400/70 shadow-[0_0_14px_rgba(232,121,249,0.65)]'
+      : 'border-amber-300 ring-2 ring-amber-400/70 shadow-[0_0_14px_rgba(251,191,36,0.65)]';
+  const badgeActiveClass =
+    accent === 'cyan'
+      ? 'border-cyan-300 bg-cyan-500/35 text-cyan-100'
+      : accent === 'fuchsia'
+      ? 'border-fuchsia-300 bg-fuchsia-500/35 text-fuchsia-100'
+      : 'border-amber-300 bg-amber-500/35 text-amber-100';
 
   // Arc from top (12 o'clock) to current angle
   const r = 16;
@@ -60,7 +95,43 @@ const RotaryKnob: React.FC<{
     : '';
 
   return (
-    <div className="flex flex-col items-center gap-0.5">
+    <div
+      title={title}
+      onPointerDown={(e) => {
+        if (!onChange) return;
+        e.preventDefault();
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        dragRef.current = { startY: e.clientY, startVal: controlValue ?? clamped };
+        setDragging(true);
+      }}
+      onPointerMove={(e) => {
+        if (!dragRef.current || !onChange) return;
+        const dy = dragRef.current.startY - e.clientY;
+        const next = Math.max(-1, Math.min(1, dragRef.current.startVal + dy / 75));
+        onChange(next);
+      }}
+      onPointerUp={() => {
+        dragRef.current = null;
+        setDragging(false);
+      }}
+      onPointerCancel={() => {
+        dragRef.current = null;
+        setDragging(false);
+      }}
+      onLostPointerCapture={() => {
+        dragRef.current = null;
+        setDragging(false);
+      }}
+      onDoubleClick={(e) => {
+        e.preventDefault();
+        onReset?.();
+      }}
+      className="touch-none group flex cursor-ns-resize flex-col items-center gap-0.5 select-none"
+    >
       <div className="relative flex h-10 w-10 items-center justify-center">
         <svg viewBox="0 0 40 40" className="pointer-events-none absolute inset-0 h-10 w-10">
           <circle
@@ -85,18 +156,37 @@ const RotaryKnob: React.FC<{
         </svg>
         <div
           className={`relative flex h-7 w-7 items-center justify-center rounded-full border bg-gradient-to-b from-zinc-800 to-zinc-950 transition-shadow ${
-            active ? 'border-zinc-500 shadow-[0_0_10px_rgba(255,255,255,0.18)]' : 'border-zinc-700'
+            isGrabbed
+              ? grabbedRing
+              : active
+              ? 'border-zinc-500 shadow-[0_0_10px_rgba(255,255,255,0.18)]'
+              : 'border-zinc-700 group-hover:border-zinc-500'
           }`}
         >
           <div
-            className="absolute inset-0 transition-transform duration-75"
+            className={`absolute inset-0 ${isGrabbed ? 'transition-none' : 'transition-transform duration-75'}`}
             style={{ transform: `rotate(${deg.toFixed(1)}deg)` }}
           >
             <div className={`mx-auto mt-1 h-2 w-0.5 rounded-full ${pointerColor}`} />
           </div>
         </div>
+        {hotkey && (
+          <span
+            className={`pointer-events-none absolute -right-1 -top-0.5 rounded border px-1 font-mono text-[7px] font-black leading-[11px] transition-colors ${
+              isGrabbed
+                ? badgeActiveClass
+                : 'border-zinc-700/90 bg-zinc-900/95 text-zinc-400 group-hover:text-zinc-200'
+            }`}
+          >
+            {hotkey}
+          </span>
+        )}
       </div>
-      <span className={`text-[9px] font-bold tracking-wider ${active ? 'text-zinc-200' : 'text-zinc-500'}`}>
+      <span
+        className={`text-[9px] font-bold tracking-wider transition-colors ${
+          isGrabbed ? 'text-white' : active ? 'text-zinc-200' : 'text-zinc-500'
+        }`}
+      >
         {label}
       </span>
     </div>
@@ -143,6 +233,10 @@ export const DjMixerCenter: React.FC<Props> = ({
   metricsRef,
   onPressPad,
   onReleasePad,
+  manualKnobs,
+  heldKnobs,
+  onKnobChange,
+  onKnobReset,
 }) => {
   const { t } = useI18n();
   const vuARefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -300,10 +394,50 @@ export const DjMixerCenter: React.FC<Props> = ({
         <div className="flex flex-col items-center gap-1.5">
           <div className="text-[10px] font-black tracking-widest text-cyan-400">CH 1</div>
           <div className="grid grid-cols-2 gap-x-2 gap-y-1">
-            <RotaryKnob label="HI" value={deckState.deckA.eq.hi} accent="cyan" />
-            <RotaryKnob label="MID" value={deckState.deckA.eq.mid} accent="cyan" />
-            <RotaryKnob label="LOW" value={deckState.deckA.eq.low} accent="cyan" />
-            <RotaryKnob label="FILTER" value={deckState.deckA.filter} accent="amber" />
+            <RotaryKnob
+              label="HI"
+              value={deckState.deckA.eq.hi + (manualKnobs?.hi ?? 0)}
+              controlValue={manualKnobs?.hi ?? 0}
+              accent="cyan"
+              hotkey={MIXER_KNOB_HOTKEYS.hi}
+              grabbed={Boolean(heldKnobs?.hi)}
+              title={t('live.knobHotkeyTitle', { label: 'HI', hotkey: MIXER_KNOB_HOTKEYS.hi })}
+              onChange={(v) => onKnobChange?.('hi', v)}
+              onReset={() => onKnobReset?.('hi')}
+            />
+            <RotaryKnob
+              label="MID"
+              value={deckState.deckA.eq.mid + (manualKnobs?.mid ?? 0)}
+              controlValue={manualKnobs?.mid ?? 0}
+              accent="cyan"
+              hotkey={MIXER_KNOB_HOTKEYS.mid}
+              grabbed={Boolean(heldKnobs?.mid)}
+              title={t('live.knobHotkeyTitle', { label: 'MID', hotkey: MIXER_KNOB_HOTKEYS.mid })}
+              onChange={(v) => onKnobChange?.('mid', v)}
+              onReset={() => onKnobReset?.('mid')}
+            />
+            <RotaryKnob
+              label="LOW"
+              value={deckState.deckA.eq.low + (manualKnobs?.low ?? 0)}
+              controlValue={manualKnobs?.low ?? 0}
+              accent="cyan"
+              hotkey={MIXER_KNOB_HOTKEYS.low}
+              grabbed={Boolean(heldKnobs?.low)}
+              title={t('live.knobHotkeyTitle', { label: 'LOW', hotkey: MIXER_KNOB_HOTKEYS.low })}
+              onChange={(v) => onKnobChange?.('low', v)}
+              onReset={() => onKnobReset?.('low')}
+            />
+            <RotaryKnob
+              label="FILTER"
+              value={deckState.deckA.filter + (manualKnobs?.filter ?? 0)}
+              controlValue={manualKnobs?.filter ?? 0}
+              accent="amber"
+              hotkey={MIXER_KNOB_HOTKEYS.filter}
+              grabbed={Boolean(heldKnobs?.filter)}
+              title={t('live.knobHotkeyTitle', { label: 'FILTER', hotkey: MIXER_KNOB_HOTKEYS.filter })}
+              onChange={(v) => onKnobChange?.('filter', v)}
+              onReset={() => onKnobReset?.('filter')}
+            />
           </div>
         </div>
 
@@ -368,10 +502,50 @@ export const DjMixerCenter: React.FC<Props> = ({
         <div className="flex flex-col items-center gap-1.5">
           <div className="text-[10px] font-black tracking-widest text-fuchsia-400">CH 2</div>
           <div className="grid grid-cols-2 gap-x-2 gap-y-1">
-            <RotaryKnob label="HI" value={deckState.deckB.eq.hi} accent="fuchsia" />
-            <RotaryKnob label="MID" value={deckState.deckB.eq.mid} accent="fuchsia" />
-            <RotaryKnob label="LOW" value={deckState.deckB.eq.low} accent="fuchsia" />
-            <RotaryKnob label="FILTER" value={deckState.deckB.filter} accent="amber" />
+            <RotaryKnob
+              label="HI"
+              value={deckState.deckB.eq.hi + (manualKnobs?.hi ?? 0)}
+              controlValue={manualKnobs?.hi ?? 0}
+              accent="fuchsia"
+              hotkey={MIXER_KNOB_HOTKEYS.hi}
+              grabbed={Boolean(heldKnobs?.hi)}
+              title={t('live.knobHotkeyTitle', { label: 'HI', hotkey: MIXER_KNOB_HOTKEYS.hi })}
+              onChange={(v) => onKnobChange?.('hi', v)}
+              onReset={() => onKnobReset?.('hi')}
+            />
+            <RotaryKnob
+              label="MID"
+              value={deckState.deckB.eq.mid + (manualKnobs?.mid ?? 0)}
+              controlValue={manualKnobs?.mid ?? 0}
+              accent="fuchsia"
+              hotkey={MIXER_KNOB_HOTKEYS.mid}
+              grabbed={Boolean(heldKnobs?.mid)}
+              title={t('live.knobHotkeyTitle', { label: 'MID', hotkey: MIXER_KNOB_HOTKEYS.mid })}
+              onChange={(v) => onKnobChange?.('mid', v)}
+              onReset={() => onKnobReset?.('mid')}
+            />
+            <RotaryKnob
+              label="LOW"
+              value={deckState.deckB.eq.low + (manualKnobs?.low ?? 0)}
+              controlValue={manualKnobs?.low ?? 0}
+              accent="fuchsia"
+              hotkey={MIXER_KNOB_HOTKEYS.low}
+              grabbed={Boolean(heldKnobs?.low)}
+              title={t('live.knobHotkeyTitle', { label: 'LOW', hotkey: MIXER_KNOB_HOTKEYS.low })}
+              onChange={(v) => onKnobChange?.('low', v)}
+              onReset={() => onKnobReset?.('low')}
+            />
+            <RotaryKnob
+              label="FILTER"
+              value={deckState.deckB.filter + (manualKnobs?.filter ?? 0)}
+              controlValue={manualKnobs?.filter ?? 0}
+              accent="amber"
+              hotkey={MIXER_KNOB_HOTKEYS.filter}
+              grabbed={Boolean(heldKnobs?.filter)}
+              title={t('live.knobHotkeyTitle', { label: 'FILTER', hotkey: MIXER_KNOB_HOTKEYS.filter })}
+              onChange={(v) => onKnobChange?.('filter', v)}
+              onReset={() => onKnobReset?.('filter')}
+            />
           </div>
         </div>
       </div>
@@ -387,13 +561,18 @@ export const DjMixerCenter: React.FC<Props> = ({
               type="button"
               onPointerDown={(e) => {
                 e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
                 onPressPad(pad.key);
               }}
               onPointerUp={() => onReleasePad(pad.key)}
-              onPointerLeave={() => onReleasePad(pad.key)}
               onPointerCancel={() => onReleasePad(pad.key)}
+              onLostPointerCapture={() => onReleasePad(pad.key)}
               title={t('live.padHotkeyTitle', { label: pad.label, hotkey: pad.hotkey })}
-              className={`relative flex flex-col items-center justify-center rounded-lg border px-1 py-1.5 text-center transition-all duration-100 active:scale-95 ${
+              className={`touch-none relative flex flex-col items-center justify-center rounded-lg border px-1 py-1.5 text-center transition-all duration-100 active:scale-95 ${
                 pad.active
                   ? palette.lit
                   : isUpcoming

@@ -99,6 +99,7 @@ export interface ExtendedFxRuntime {
   shortLabel: string;
   group: 'R1' | 'R2' | 'R4';
   padKey: FxPadKey;
+  hotkey: string;
   color: 'rose' | 'amber' | 'sky' | 'fuchsia' | 'cyan' | 'emerald' | 'orange';
   active: boolean;
   upcoming: boolean;
@@ -168,16 +169,17 @@ export const EXTENDED_FX_DEFS: Array<{
   shortLabel: string;
   group: 'R1' | 'R2' | 'R4';
   padKey: FxPadKey;
+  hotkey: string;
   color: ExtendedFxRuntime['color'];
 }> = [
-  { key: 'pitch_riser', shortLabel: 'PITCH RISER', group: 'R1', padKey: 'riser_build', color: 'rose' },
-  { key: 'pitched_snare_roll', shortLabel: 'SNARE ROLL', group: 'R1', padKey: 'loop_roll', color: 'amber' },
-  { key: 'impact_downlifter', shortLabel: 'IMPACT', group: 'R1', padKey: 'riser_build', color: 'rose' },
-  { key: 'long_dub_echo', shortLabel: 'DUB ECHO', group: 'R2', padKey: 'vocal_echo_out', color: 'sky' },
-  { key: 'echo_freeze', shortLabel: 'ECHO FREEZE', group: 'R2', padKey: 'reverb_wash', color: 'fuchsia' },
-  { key: 'flanger_phaser', shortLabel: 'FLANGE / JET', group: 'R4', padKey: 'filter_sweep', color: 'cyan' },
-  { key: 'bitcrush', shortLabel: 'BITCRUSH', group: 'R4', padKey: 'trans_gate', color: 'emerald' },
-  { key: 'scratch_tone_play', shortLabel: 'SCRATCH', group: 'R4', padKey: 'brake_spin', color: 'orange' },
+  { key: 'pitch_riser', shortLabel: 'PITCH RISER', group: 'R1', padKey: 'riser_build', hotkey: 'A', color: 'rose' },
+  { key: 'pitched_snare_roll', shortLabel: 'SNARE ROLL', group: 'R1', padKey: 'loop_roll', hotkey: 'S', color: 'amber' },
+  { key: 'impact_downlifter', shortLabel: 'IMPACT', group: 'R1', padKey: 'riser_build', hotkey: 'D', color: 'rose' },
+  { key: 'long_dub_echo', shortLabel: 'DUB ECHO', group: 'R2', padKey: 'vocal_echo_out', hotkey: 'G', color: 'sky' },
+  { key: 'echo_freeze', shortLabel: 'ECHO FREEZE', group: 'R2', padKey: 'reverb_wash', hotkey: 'H', color: 'fuchsia' },
+  { key: 'flanger_phaser', shortLabel: 'FLANGE / JET', group: 'R4', padKey: 'filter_sweep', hotkey: 'J', color: 'cyan' },
+  { key: 'bitcrush', shortLabel: 'BITCRUSH', group: 'R4', padKey: 'trans_gate', hotkey: 'K', color: 'emerald' },
+  { key: 'scratch_tone_play', shortLabel: 'SCRATCH', group: 'R4', padKey: 'brake_spin', hotkey: 'L', color: 'orange' },
 ];
 
 export function mapSamplerSoundToPadKey(sound: string): SamplerPadKey {
@@ -576,6 +578,7 @@ export function computeLiveDeckState(
   isPlaying: boolean,
   manualPadBoosts: Partial<Record<FxPadKey, number>> = {},
   manualSamplerBoosts: Partial<Record<SamplerPadKey, number>> = {},
+  manualExtendedFxBoosts: Partial<Record<ExtendedFxKey, number>> = {},
 ): LiveDeckState {
   const t = Math.max(0, currentTimeSec);
 
@@ -598,12 +601,16 @@ export function computeLiveDeckState(
     };
   });
 
-  const defaultExtFx: ExtendedFxRuntime[] = EXTENDED_FX_DEFS.map((def) => ({
-    ...def,
-    active: false,
-    upcoming: false,
-    intensity: 0,
-  }));
+  const defaultExtFx: ExtendedFxRuntime[] = EXTENDED_FX_DEFS.map((def) => {
+    const manual = clamp(manualExtendedFxBoosts[def.key] ?? 0, 0, 1);
+    return {
+      ...def,
+      active: manual > 0.05,
+      upcoming: false,
+      intensity: manual,
+      subLabel: manual > 0.05 ? 'LIVE' : undefined,
+    };
+  });
 
   if (!payload || !payload.ready || payload.timeline.length === 0) {
     return {
@@ -1218,22 +1225,27 @@ export function computeLiveDeckState(
   );
 
   const extendedFxUnits: ExtendedFxRuntime[] = EXTENDED_FX_DEFS.map((def) => {
-    const isAct = activeOverlayTypes.has(def.key);
+    const manual = clamp(manualExtendedFxBoosts[def.key] ?? 0, 0, 1);
+    const autoAct = activeOverlayTypes.has(def.key);
+    const isAct = autoAct || manual > 0.05;
     const isUp = !isAct && upcomingOverlayTypes.has(def.key);
     const parentPad = fxPads.find((p) => p.key === def.padKey);
-    const intensity = isAct ? Math.max(0.45, parentPad?.intensity ?? 0.7) : 0;
+    const intensity = isAct
+      ? Math.max(manual, autoAct ? Math.max(0.45, parentPad?.intensity ?? 0.7) : 0)
+      : 0;
     return {
       ...def,
       active: isAct,
       upcoming: isUp,
       intensity,
-      subLabel: isAct ? parentPad?.subLabel || 'ON' : isUp ? 'NEXT' : undefined,
+      subLabel: manual > 0.05 ? 'LIVE' : autoAct ? parentPad?.subLabel || 'ON' : isUp ? 'NEXT' : undefined,
     };
   });
 
   const maxManualBoost = Math.max(
     Object.values(manualPadBoosts).reduce<number>((acc, v) => Math.max(acc, v ?? 0), 0),
     Object.values(manualSamplerBoosts).reduce<number>((acc, v) => Math.max(acc, v ?? 0), 0),
+    Object.values(manualExtendedFxBoosts).reduce<number>((acc, v) => Math.max(acc, v ?? 0), 0),
   );
   const transitionMoodIntensity = activeTransition
     ? clamp(0.45 + 0.55 * Math.sin(transitionProgress * Math.PI), 0, 1)

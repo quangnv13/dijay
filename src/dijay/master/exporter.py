@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,9 @@ import soundfile as sf
 from dijay import CHANNELS, SAMPLE_RATE, __version__
 from dijay.config import DijaySettings, ProjectPaths, get_settings
 from dijay.master.pa_master import (
+    _in_memory_max_frames,
     _step_lufs_drive,
+    _true_peak_limit_with_tp,
     master_audio,
     master_wav_streaming,
     measure_lufs_2xn,
@@ -664,14 +667,13 @@ def _match_lufs_without_clipping(
     best_err = float("inf")
 
     for _ in range(8):
-        candidate = true_peak_limit(
+        candidate, post_tp = _true_peak_limit_with_tp(
             clip,
             sr=sr,
             ceiling_dbtp=ceiling_dbtp,
             gain_db=drive_db,
         )
         post_lufs = measure_lufs_2xn(candidate, sr)
-        post_tp = measure_true_peak_2xn_dbtp(candidate, oversample=4)
         abs_err = abs(post_lufs - target_lufs)
 
         if best_candidate is None or (post_tp <= ceiling_dbtp and abs_err < best_err):
@@ -747,15 +749,29 @@ def export_ab_comparison(
         start = 0
     else:
         hop = max(1, int(sample_rate))
-        best_energy = -1.0
-        start = max(0, (n_samples - win) // 2)
-        for cand in range(0, n_samples - win + 1, hop):
-            seg_pre = pre_buf[:, cand : cand + win].astype(np.float64)
-            seg_post = post_buf[:, cand : cand + win].astype(np.float64)
-            energy = float(np.mean(seg_pre * seg_pre) + np.mean(seg_post * seg_post))
-            if energy > best_energy:
-                best_energy = energy
-                start = cand
+        n_blocks = n_samples // hop
+        win_blocks = max(1, int(round(float(win) / float(hop))))
+        if n_blocks >= win_blocks and win == win_blocks * hop:
+            pre_blk = pre_buf[:, : n_blocks * hop].reshape(CHANNELS, n_blocks, hop)
+            post_blk = post_buf[:, : n_blocks * hop].reshape(CHANNELS, n_blocks, hop)
+            comb = (
+                np.mean(pre_blk.astype(np.float64) ** 2, axis=(0, 2))
+                + np.mean(post_blk.astype(np.float64) ** 2, axis=(0, 2))
+            )
+            csum = np.concatenate([[0.0], np.cumsum(comb)])
+            win_sums = csum[win_blocks:] - csum[:-win_blocks]
+            best_idx = int(np.argmax(win_sums))
+            start = min(n_samples - win, best_idx * hop)
+        else:
+            best_energy = -1.0
+            start = max(0, (n_samples - win) // 2)
+            for cand in range(0, n_samples - win + 1, hop):
+                seg_pre = pre_buf[:, cand : cand + win].astype(np.float64)
+                seg_post = post_buf[:, cand : cand + win].astype(np.float64)
+                energy = float(np.mean(seg_pre * seg_pre) + np.mean(seg_post * seg_post))
+                if energy > best_energy:
+                    best_energy = energy
+                    start = cand
 
     pre_slice = pre_buf[:, start : start + win]
     post_slice = post_buf[:, start : start + win]
@@ -991,7 +1007,7 @@ def master_and_export(
     cue_path = paths.exports_dir / "set_final.cue"
     tracklist_path = paths.exports_dir / "tracklist.txt"
 
-    use_streaming = ref_candidate is None and n_frames > sr * 60 * 20
+    use_streaming = ref_candidate is None and n_frames > _in_memory_max_frames(sr)
 
     ab_pre_str: str | None = None
     ab_post_str: str | None = None
@@ -1023,31 +1039,43 @@ def master_and_export(
                 "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             }
 
-            _stream_wav_pcm16_tpdf_from_wav(mastered_tmp_wav, pa_wav_path, sample_rate=sr)
-            _stream_flac_pcm24_from_wav(
-                mastered_tmp_wav, archive_flac_path, sample_rate=sr, metadata=tags
-            )
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_wav = pool.submit(
+                    _stream_wav_pcm16_tpdf_from_wav, mastered_tmp_wav, pa_wav_path, sample_rate=sr
+                )
+                f_flac = pool.submit(
+                    _stream_flac_pcm24_from_wav,
+                    mastered_tmp_wav,
+                    archive_flac_path,
+                    sample_rate=sr,
+                    metadata=tags,
+                )
+                f_ab = None
+                if ab:
+                    ab_pre_path = paths.exports_dir / "ab_pre_master_12lufs.wav"
+                    ab_post_path = paths.exports_dir / "ab_post_master_12lufs.wav"
+                    f_ab = pool.submit(
+                        _export_ab_comparison_streaming,
+                        pre_wav=in_wav,
+                        post_wav=mastered_tmp_wav,
+                        pre_path=ab_pre_path,
+                        post_path=ab_post_path,
+                        sample_rate=sr,
+                        target_lufs=cfg.ab_compare_lufs,
+                        sample_sec=cfg.ab_sample_sec,
+                        ceiling_dbtp=prof_spec.true_peak_dbtp,
+                    )
+                f_wav.result()
+                f_flac.result()
+                if f_ab is not None:
+                    f_ab.result()
+                    ab_pre_str = str(ab_pre_path)
+                    ab_post_str = str(ab_post_path)
 
             if mp3:
                 mp3_path = paths.exports_dir / "set_final.mp3"
                 write_mp3_320(archive_flac_path, mp3_path, metadata=tags)
                 mp3_path_str = str(mp3_path)
-
-            if ab:
-                ab_pre_path = paths.exports_dir / "ab_pre_master_12lufs.wav"
-                ab_post_path = paths.exports_dir / "ab_post_master_12lufs.wav"
-                _export_ab_comparison_streaming(
-                    pre_wav=in_wav,
-                    post_wav=mastered_tmp_wav,
-                    pre_path=ab_pre_path,
-                    post_path=ab_post_path,
-                    sample_rate=sr,
-                    target_lufs=cfg.ab_compare_lufs,
-                    sample_sec=cfg.ab_sample_sec,
-                    ceiling_dbtp=prof_spec.true_peak_dbtp,
-                )
-                ab_pre_str = str(ab_pre_path)
-                ab_post_str = str(ab_post_path)
         finally:
             mastered_tmp_wav.unlink(missing_ok=True)
     else:
@@ -1070,15 +1098,15 @@ def master_and_export(
         else:
             working = pre_master
 
-        mastered, _ = master_audio(
+        mastered, m_metrics = master_audio(
             working,
             sr=sr,
             profile_spec=prof_spec,
             settings=cfg,
             return_metrics=True,
         )
-        final_lufs = measure_lufs_2xn(mastered, sr)
-        final_tp = measure_true_peak_2xn_dbtp(mastered, oversample=4)
+        final_lufs = m_metrics.post_lufs
+        final_tp = m_metrics.post_true_peak_dbtp
         total_duration_sec = float(mastered.shape[1]) / float(sr)
 
         tags = {
@@ -1090,29 +1118,37 @@ def master_and_export(
             "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         }
 
-        write_wav_pcm16_tpdf(pa_wav_path, mastered, sample_rate=sr)
-        write_flac_pcm24(archive_flac_path, mastered, sample_rate=sr, metadata=tags)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_wav = pool.submit(write_wav_pcm16_tpdf, pa_wav_path, mastered, sample_rate=sr)
+            f_flac = pool.submit(
+                write_flac_pcm24, archive_flac_path, mastered, sample_rate=sr, metadata=tags
+            )
+            f_ab = None
+            if ab:
+                ab_pre_path = paths.exports_dir / "ab_pre_master_12lufs.wav"
+                ab_post_path = paths.exports_dir / "ab_post_master_12lufs.wav"
+                f_ab = pool.submit(
+                    export_ab_comparison,
+                    pre_master=pre_master,
+                    post_master=mastered,
+                    pre_path=ab_pre_path,
+                    post_path=ab_post_path,
+                    sample_rate=sr,
+                    target_lufs=cfg.ab_compare_lufs,
+                    sample_sec=cfg.ab_sample_sec,
+                    ceiling_dbtp=prof_spec.true_peak_dbtp,
+                )
+            f_wav.result()
+            f_flac.result()
+            if f_ab is not None:
+                f_ab.result()
+                ab_pre_str = str(ab_pre_path)
+                ab_post_str = str(ab_post_path)
 
         if mp3:
             mp3_path = paths.exports_dir / "set_final.mp3"
             write_mp3_320(archive_flac_path, mp3_path, metadata=tags)
             mp3_path_str = str(mp3_path)
-
-        if ab:
-            ab_pre_path = paths.exports_dir / "ab_pre_master_12lufs.wav"
-            ab_post_path = paths.exports_dir / "ab_post_master_12lufs.wav"
-            export_ab_comparison(
-                pre_master=pre_master,
-                post_master=mastered,
-                pre_path=ab_pre_path,
-                post_path=ab_post_path,
-                sample_rate=sr,
-                target_lufs=cfg.ab_compare_lufs,
-                sample_sec=cfg.ab_sample_sec,
-                ceiling_dbtp=prof_spec.true_peak_dbtp,
-            )
-            ab_pre_str = str(ab_pre_path)
-            ab_post_str = str(ab_post_path)
 
     resolved_timings = resolve_track_timings(
         paths=paths,

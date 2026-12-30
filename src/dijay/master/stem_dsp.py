@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Mapping
 
 import numpy as np
@@ -29,6 +31,58 @@ def validate_stereo_f32(audio: np.ndarray, *, name: str = "audio") -> np.ndarray
     return cleaned.astype(np.float32, copy=False)
 
 
+def _chunk_true_peak_amp(
+    buf: np.ndarray,
+    start: int,
+    end: int,
+    n_samples: int,
+    oversample: int,
+    pad: int,
+) -> float:
+    ctx_start = max(0, start - pad)
+    ctx_end = min(n_samples, end + pad)
+    chunk = buf[:, ctx_start:ctx_end].astype(np.float64, copy=False)
+    up = resample_poly(chunk, oversample, 1, axis=1)
+    trim_left = (start - ctx_start) * oversample
+    trim_right = trim_left + (end - start) * oversample
+    core = up[:, trim_left:trim_right]
+    max_amp = float(np.max(np.abs(core))) if core.size else 0.0
+
+    # Evaluate reflect-padded boundaries at t=0 and t=end to match libswresample/ebur128
+    if start == 0 and n_samples > 1:
+        b_end = min(n_samples, pad + 64)
+        ref_l = min(64, b_end - 1)
+        if ref_l > 0:
+            padded_l = np.pad(
+                buf[:, :b_end].astype(np.float64, copy=False),
+                ((0, 0), (ref_l, 0)),
+                mode="reflect",
+            )
+            up_l = resample_poly(padded_l, oversample, 1, axis=1)
+            eval_l = min(end - start, pad) * oversample
+            core_l = up_l[:, ref_l * oversample : ref_l * oversample + eval_l]
+            if core_l.size:
+                max_amp = max(max_amp, float(np.max(np.abs(core_l))))
+
+    if end == n_samples and n_samples > 1:
+        b_start = max(0, n_samples - (pad + 64))
+        ref_r = min(64, (n_samples - b_start) - 1)
+        if ref_r > 0:
+            padded_r = np.pad(
+                buf[:, b_start:n_samples].astype(np.float64, copy=False),
+                ((0, 0), (0, ref_r)),
+                mode="reflect",
+            )
+            up_r = resample_poly(padded_r, oversample, 1, axis=1)
+            eval_r = min(end - start, pad) * oversample
+            end_idx = up_r.shape[1] - ref_r * oversample
+            core_r = up_r[:, max(0, end_idx - eval_r) : end_idx]
+            if core_r.size:
+                max_amp = max(max_amp, float(np.max(np.abs(core_r))))
+
+    return max_amp
+
+
 def measure_true_peak_2xn_dbtp(audio: np.ndarray, oversample: int = 4) -> float:
     """Measure 4x oversampled True Peak (dBTP) on a `(2, N)` buffer in bounded chunks."""
     buf = validate_stereo_f32(audio, name="audio")
@@ -37,52 +91,22 @@ def measure_true_peak_2xn_dbtp(audio: np.ndarray, oversample: int = 4) -> float:
         return -120.0
 
     pad = 256
-    max_amp = 0.0
-    for start in range(0, n_samples, _CHUNK_SAMPLES):
-        end = min(n_samples, start + _CHUNK_SAMPLES)
-        ctx_start = max(0, start - pad)
-        ctx_end = min(n_samples, end + pad)
-        chunk = buf[:, ctx_start:ctx_end].astype(np.float64, copy=False)
-        up = resample_poly(chunk, oversample, 1, axis=1)
-        trim_left = (start - ctx_start) * oversample
-        trim_right = trim_left + (end - start) * oversample
-        core = up[:, trim_left:trim_right]
-        if core.size:
-            chunk_max = float(np.max(np.abs(core)))
-            if chunk_max > max_amp:
-                max_amp = chunk_max
+    sub_chunk = min(_CHUNK_SAMPLES, SAMPLE_RATE * 15)
+    ranges = [
+        (start, min(n_samples, start + sub_chunk))
+        for start in range(0, n_samples, sub_chunk)
+    ]
 
-        # Evaluate reflect-padded boundaries at t=0 and t=end to match libswresample/ebur128
-        if start == 0 and n_samples > 1:
-            b_end = min(n_samples, pad + 64)
-            ref_l = min(64, b_end - 1)
-            if ref_l > 0:
-                padded_l = np.pad(
-                    buf[:, :b_end].astype(np.float64, copy=False),
-                    ((0, 0), (ref_l, 0)),
-                    mode="reflect",
-                )
-                up_l = resample_poly(padded_l, oversample, 1, axis=1)
-                eval_l = min(end - start, pad) * oversample
-                core_l = up_l[:, ref_l * oversample : ref_l * oversample + eval_l]
-                if core_l.size:
-                    max_amp = max(max_amp, float(np.max(np.abs(core_l))))
-
-        if end == n_samples and n_samples > 1:
-            b_start = max(0, n_samples - (pad + 64))
-            ref_r = min(64, (n_samples - b_start) - 1)
-            if ref_r > 0:
-                padded_r = np.pad(
-                    buf[:, b_start:n_samples].astype(np.float64, copy=False),
-                    ((0, 0), (0, ref_r)),
-                    mode="reflect",
-                )
-                up_r = resample_poly(padded_r, oversample, 1, axis=1)
-                eval_r = min(end - start, pad) * oversample
-                end_idx = up_r.shape[1] - ref_r * oversample
-                core_r = up_r[:, max(0, end_idx - eval_r) : end_idx]
-                if core_r.size:
-                    max_amp = max(max_amp, float(np.max(np.abs(core_r))))
+    if len(ranges) == 1:
+        max_amp = _chunk_true_peak_amp(buf, ranges[0][0], ranges[0][1], n_samples, oversample, pad)
+    else:
+        max_workers = min(len(ranges), max(1, os.cpu_count() or 4), 8)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(_chunk_true_peak_amp, buf, s, e, n_samples, oversample, pad)
+                for s, e in ranges
+            ]
+            max_amp = max(f.result() for f in futures)
 
     return float(20.0 * math.log10(max(max_amp, 1e-12)))
 

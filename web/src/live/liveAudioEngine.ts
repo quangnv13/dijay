@@ -29,8 +29,10 @@ export class LiveAudioPerformanceEngine {
   private inputNode: GainNode;
   private outputNode: GainNode;
 
-  // Master insert chain (dry music)
+  // Master insert chain (dry music): 3-Band Isolator EQ -> Master Sweep Filter -> Gate Gain
   private lowKillFilter: BiquadFilterNode;
+  private eqMidFilter: BiquadFilterNode;
+  private eqHighFilter: BiquadFilterNode;
   private masterFilter: BiquadFilterNode;
   private gateGain: GainNode;
 
@@ -48,6 +50,7 @@ export class LiveAudioPerformanceEngine {
 
   private enabled = false;
   private lowKillActive = false;
+  private eqValues = { hi: 0, mid: 0, low: 0 }; // -1..+1
   private masterFilterValue = 0; // -1..+1
   private samplerVolume = 0.85;
 
@@ -55,6 +58,7 @@ export class LiveAudioPerformanceEngine {
   private loadingPromises = new Map<string, Promise<AudioBuffer | null>>();
   private activeVoices = new Map<string, ActiveVoice>();
   private heldKeys = new Set<string>();
+  private pressTokens = new Map<string, number>();
   private fxIntervals = new Map<string, number>();
 
   constructor(ctx: AudioContext, source: AudioNode, destination: AudioNode) {
@@ -63,11 +67,22 @@ export class LiveAudioPerformanceEngine {
     this.inputNode = ctx.createGain();
     this.outputNode = ctx.createGain();
 
-    // 1. Master insert chain: Low-Kill Shelf -> Master Sweep Filter -> Gate Gain
+    // 1. Master insert chain: 3-Band EQ (LOW/MID/HI) -> Master Sweep Filter -> Gate Gain
     this.lowKillFilter = ctx.createBiquadFilter();
     this.lowKillFilter.type = 'lowshelf';
     this.lowKillFilter.frequency.value = 250;
     this.lowKillFilter.gain.value = 0;
+
+    this.eqMidFilter = ctx.createBiquadFilter();
+    this.eqMidFilter.type = 'peaking';
+    this.eqMidFilter.frequency.value = 1100;
+    this.eqMidFilter.Q.value = 0.85;
+    this.eqMidFilter.gain.value = 0;
+
+    this.eqHighFilter = ctx.createBiquadFilter();
+    this.eqHighFilter.type = 'highshelf';
+    this.eqHighFilter.frequency.value = 3600;
+    this.eqHighFilter.gain.value = 0;
 
     this.masterFilter = ctx.createBiquadFilter();
     this.masterFilter.type = 'allpass';
@@ -106,7 +121,9 @@ export class LiveAudioPerformanceEngine {
     // Wire graph
     source.connect(this.inputNode);
     this.inputNode.connect(this.lowKillFilter);
-    this.lowKillFilter.connect(this.masterFilter);
+    this.lowKillFilter.connect(this.eqMidFilter);
+    this.eqMidFilter.connect(this.eqHighFilter);
+    this.eqHighFilter.connect(this.masterFilter);
     this.masterFilter.connect(this.gateGain);
     this.gateGain.connect(this.outputNode);
 
@@ -149,7 +166,9 @@ export class LiveAudioPerformanceEngine {
     if (next) {
       this.preloadBuiltinSamples();
       this.applyMasterFilter(this.masterFilterValue);
-      this.applyLowKill(this.lowKillActive);
+      this.applyLowEq();
+      this.applyEqBand('mid', this.eqValues.mid);
+      this.applyEqBand('hi', this.eqValues.hi);
     } else {
       this.heldKeys.clear();
       this.resetAllFx();
@@ -169,19 +188,44 @@ export class LiveAudioPerformanceEngine {
 
   public setLowKill(killed: boolean): void {
     this.lowKillActive = killed;
-    if (!this.enabled) return;
-    this.applyLowKill(killed);
+    this.applyLowEq();
   }
 
-  private applyLowKill(killed: boolean): void {
+  private mapEqKnobToDb(val: number, maxCutDb: number, maxBoostDb = 8.0): number {
+    if (Math.abs(val) < 0.015) return 0.0;
+    if (val < 0) {
+      return -Math.pow(-val, 1.3) * maxCutDb;
+    }
+    return val * maxBoostDb;
+  }
+
+  private applyLowEq(): void {
     const now = this.ctx.currentTime;
+    const gainDb = this.lowKillActive ? -26.0 : this.mapEqKnobToDb(this.eqValues.low, 26.0, 8.0);
     this.lowKillFilter.gain.cancelScheduledValues(now);
-    this.lowKillFilter.gain.setTargetAtTime(killed ? -26.0 : 0.0, now, 0.02);
+    this.lowKillFilter.gain.setTargetAtTime(gainDb, now, 0.018);
+  }
+
+  private applyEqBand(band: 'hi' | 'mid' | 'low', val: number): void {
+    if (band === 'low') {
+      this.applyLowEq();
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const node = band === 'hi' ? this.eqHighFilter : this.eqMidFilter;
+    const gainDb = this.mapEqKnobToDb(val, 24.0, 8.0);
+    node.gain.cancelScheduledValues(now);
+    node.gain.setTargetAtTime(gainDb, now, 0.018);
+  }
+
+  public setEqBand(band: 'hi' | 'mid' | 'low', val: number): void {
+    const clamped = Math.max(-1, Math.min(1, val));
+    this.eqValues[band] = clamped;
+    this.applyEqBand(band, clamped);
   }
 
   public setMasterFilter(val: number): void {
     this.masterFilterValue = Math.max(-1, Math.min(1, val));
-    if (!this.enabled) return;
     this.applyMasterFilter(this.masterFilterValue);
   }
 
@@ -257,18 +301,8 @@ export class LiveAudioPerformanceEngine {
     return true;
   }
 
-  private async playWavMomentary(key: string, filename: string, gainVal = 1.0): Promise<void> {
-    if (!this.enabled) return;
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume().catch(() => {});
-    }
-
+  private startBufferVoice(key: string, buf: AudioBuffer, gainVal: number): void {
     this.stopVoice(key, 0.015);
-
-    const buf = await this.loadWavBuffer(filename);
-    // If user already released the button while buffer was fetching, abort!
-    if (!buf || !this.enabled || !this.heldKeys.has(key)) return;
-
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
 
@@ -285,12 +319,21 @@ export class LiveAudioPerformanceEngine {
       stopFn: (fadeSec: number) => {
         const t = this.ctx.currentTime;
         try {
-          g.gain.cancelScheduledValues(t);
-          g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), t);
+          const gp = g.gain as AudioParam & { cancelAndHoldAtTime?: (time: number) => AudioParam };
+          if (typeof gp.cancelAndHoldAtTime === 'function') {
+            gp.cancelAndHoldAtTime(t);
+          } else {
+            g.gain.cancelScheduledValues(t);
+            g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), t);
+          }
           g.gain.linearRampToValueAtTime(0.0001, t + fadeSec);
-          src.stop(t + fadeSec + 0.01);
+          src.stop(t + fadeSec + 0.012);
         } catch {
-          // ignore
+          try {
+            src.stop();
+          } catch {
+            // ignore
+          }
         }
       },
     };
@@ -309,6 +352,30 @@ export class LiveAudioPerformanceEngine {
     };
 
     src.start(now);
+  }
+
+  private playWavMomentary(key: string, filename: string, gainVal = 1.0, token = 0): void {
+    if (!this.enabled) return;
+
+    // Fast synchronous path when AudioContext is running and buffer is already cached
+    const cached = this.bufferCache.get(filename);
+    if (cached && this.ctx.state === 'running') {
+      if (!this.heldKeys.has(key) || this.pressTokens.get(key) !== token) return;
+      this.startBufferVoice(key, cached, gainVal);
+      return;
+    }
+
+    // Async path (first load or suspended context) — strictly guarded by heldKeys + pressTokens
+    void (async () => {
+      if (this.ctx.state === 'suspended') {
+        await this.ctx.resume().catch(() => {});
+      }
+      const buf = cached ?? (await this.loadWavBuffer(filename));
+      if (!buf || !this.enabled || !this.heldKeys.has(key) || this.pressTokens.get(key) !== token) {
+        return;
+      }
+      this.startBufferVoice(key, buf, gainVal);
+    })();
   }
 
   private startAirhornMomentary(key: string): void {
@@ -437,11 +504,13 @@ export class LiveAudioPerformanceEngine {
       void this.ctx.resume();
     }
     const voiceKey = `sampler:${key}`;
+    const token = (this.pressTokens.get(voiceKey) ?? 0) + 1;
+    this.pressTokens.set(voiceKey, token);
     this.heldKeys.add(voiceKey);
 
     const wav = BUILTIN_SAMPLER_PAD_WAVS[key];
     if (wav) {
-      void this.playWavMomentary(voiceKey, wav, 0.95);
+      this.playWavMomentary(voiceKey, wav, 0.95, token);
     } else if (key === 'airhorn') {
       this.startAirhornMomentary(voiceKey);
     }
@@ -449,6 +518,7 @@ export class LiveAudioPerformanceEngine {
 
   public releaseSamplerPad(key: SamplerPadKey): void {
     const voiceKey = `sampler:${key}`;
+    this.pressTokens.set(voiceKey, (this.pressTokens.get(voiceKey) ?? 0) + 1);
     this.heldKeys.delete(voiceKey);
     this.stopVoice(voiceKey, 0.03);
   }
@@ -459,6 +529,8 @@ export class LiveAudioPerformanceEngine {
       void this.ctx.resume();
     }
     const fxKey = `fx:${key}`;
+    const token = (this.pressTokens.get(fxKey) ?? 0) + 1;
+    this.pressTokens.set(fxKey, token);
     this.heldKeys.add(fxKey);
 
     const now = this.ctx.currentTime;
@@ -513,7 +585,7 @@ export class LiveAudioPerformanceEngine {
       }
 
       case 'riser_build': {
-        void this.playWavMomentary(fxKey, RISER_WAV, 0.88);
+        this.playWavMomentary(fxKey, RISER_WAV, 0.88, token);
         break;
       }
 
@@ -532,6 +604,7 @@ export class LiveAudioPerformanceEngine {
 
   public releaseFxPad(key: FxPadKey): void {
     const fxKey = `fx:${key}`;
+    this.pressTokens.set(fxKey, (this.pressTokens.get(fxKey) ?? 0) + 1);
     this.heldKeys.delete(fxKey);
     const now = this.ctx.currentTime;
 
@@ -588,8 +661,18 @@ export class LiveAudioPerformanceEngine {
     this.fxIntervals.clear();
 
     const now = this.ctx.currentTime;
+    this.lowKillActive = false;
+    this.eqValues = { hi: 0, mid: 0, low: 0 };
+    this.masterFilterValue = 0;
+
     this.lowKillFilter.gain.cancelScheduledValues(now);
     this.lowKillFilter.gain.setTargetAtTime(0, now, 0.02);
+
+    this.eqMidFilter.gain.cancelScheduledValues(now);
+    this.eqMidFilter.gain.setTargetAtTime(0, now, 0.02);
+
+    this.eqHighFilter.gain.cancelScheduledValues(now);
+    this.eqHighFilter.gain.setTargetAtTime(0, now, 0.02);
 
     this.masterFilter.frequency.cancelScheduledValues(now);
     this.masterFilter.Q.cancelScheduledValues(now);

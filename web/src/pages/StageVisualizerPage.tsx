@@ -47,6 +47,7 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const webglCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeProjectRef = useRef<string | null>(projectName);
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
     w: typeof window !== 'undefined' ? window.innerWidth : 1920,
     h: typeof window !== 'undefined' ? window.innerHeight : 1080,
@@ -94,6 +95,10 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
   useEffect(() => {
     configRef.current = config;
   }, [config]);
+
+  useEffect(() => {
+    activeProjectRef.current = activeProject;
+  }, [activeProject]);
 
   const effectiveProject = projectName || activeProject;
 
@@ -230,13 +235,14 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
         };
       },
       onCommand: (cmd) => {
+        const targetProj = projectName || activeProjectRef.current;
         if (cmd.patch) {
           setConfig((prev) => {
             const next = { ...prev, ...cmd.patch };
             configRef.current = next;
             if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
             saveTimerRef.current = window.setTimeout(() => {
-              void saveStageConfig(projectName || activeProject, next).catch(() => {});
+              void saveStageConfig(targetProj, next).catch(() => {});
             }, 350);
             return next;
           });
@@ -248,7 +254,7 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
           localBurstRef.current += 1;
         }
         if (cmd.logoUpdated) {
-          void refreshStageConfig(projectName || activeProject);
+          void refreshStageConfig(targetProj);
         }
       },
     });
@@ -258,7 +264,7 @@ export const StageVisualizerPage: React.FC<Props> = ({ projectName }) => {
       client.close();
       syncRef.current = null;
     };
-  }, [projectName, activeProject, refreshStageConfig]);
+  }, [projectName, refreshStageConfig]);
 
   // Manage Microphone / Line-In audio source when selected
   useEffect(() => {

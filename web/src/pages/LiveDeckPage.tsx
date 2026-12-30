@@ -25,10 +25,11 @@ import { fetchStageEnvelope, getLiveDeck, getStageConfig } from '../api/client';
 import {
   AudioVisualizerCanvas,
   type AudioMetrics,
+  type StageLookaheadVisual,
   type VisualizerMode,
 } from '../components/live/AudioVisualizerCanvas';
-import { DjMixerCenter } from '../components/live/DjMixerCenter';
-import { JogWheelDeck } from '../components/live/JogWheelDeck';
+import { DjMixerCenter, type MixerKnobKey } from '../components/live/DjMixerCenter';
+import { JogWheelDeck, type DeckPlatterControl } from '../components/live/JogWheelDeck';
 import { MixCueNotification } from '../components/live/MixCueNotification';
 import { ProFxQueueWing } from '../components/live/ProFxQueueWing';
 import { SamplerBankWing } from '../components/live/SamplerBankWing';
@@ -36,9 +37,11 @@ import { LanguageSwitcher, useI18n } from '../i18n';
 import { localizeLiveReason } from '../i18n/translations';
 import {
   BASE_TRANSITION_LABELS,
+  EXTENDED_FX_DEFS,
   FX_PAD_DEFS,
   SAMPLER_PAD_DEFS,
   computeLiveDeckState,
+  type ExtendedFxKey,
   type FxPadKey,
   type LiveDeckState,
   type SamplerPadKey,
@@ -60,8 +63,9 @@ interface Props {
 }
 
 const VIS_MODES: Array<{ id: VisualizerMode; label: string }> = [
-  { id: 'nebula', label: 'Club Nebula' },
+  { id: 'eq', label: 'Pro EQ' },
   { id: 'spectrum', label: 'CDJ Spectrum' },
+  { id: 'nebula', label: 'Club Nebula' },
   { id: 'vortex', label: 'Cyber Vortex' },
 ];
 
@@ -92,12 +96,24 @@ export const LiveDeckPage: React.FC<Props> = ({
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.95);
   const [muted, setMuted] = useState(false);
-  const [visMode, setVisMode] = useState<VisualizerMode>('nebula');
+  const [visMode, setVisMode] = useState<VisualizerMode>('eq');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [liveJamEnabled, setLiveJamEnabled] = useState(false);
   const [liveFilter, setLiveFilter] = useState(0); // -1 (LPF) .. 0 .. +1 (HPF)
   const [liveLowKill, setLiveLowKill] = useState(false);
   const [liveSamplerVol, setLiveSamplerVol] = useState(0.85);
+  const [manualKnobs, setManualKnobs] = useState<Record<MixerKnobKey, number>>({
+    hi: 0,
+    mid: 0,
+    low: 0,
+    filter: 0,
+  });
+  const [heldKnobMap, setHeldKnobMap] = useState<Record<MixerKnobKey, boolean>>({
+    hi: false,
+    mid: false,
+    low: false,
+    filter: false,
+  });
   const [stageRemoteOpen, setStageRemoteOpen] = useState(false);
   const [stageEnvelopeReady, setStageEnvelopeReady] = useState(false);
   const [stageRemoteState, setStageRemoteState] = useState<Partial<StageConfig>>({
@@ -120,6 +136,8 @@ export const LiveDeckPage: React.FC<Props> = ({
   const stageEnvelopeRef = useRef<StageAudioEnvelope | null>(null);
   const stageSyncOffsetMsRef = useRef<number>(35);
   const lastEnvKickFrameRef = useRef<number>(-1);
+  const envKickSeqRef = useRef<number>(0);
+  const lookaheadVisualRef = useRef<StageLookaheadVisual | null>(null);
   const stageSyncRef = useRef<StageSyncClient | null>(null);
   const stageSeqRef = useRef<number>(0);
 
@@ -128,9 +146,22 @@ export const LiveDeckPage: React.FC<Props> = ({
   const pendingSeekRef = useRef<number | null>(null);
   const manualBoostsRef = useRef<Partial<Record<FxPadKey, number>>>({});
   const manualSamplerBoostsRef = useRef<Partial<Record<SamplerPadKey, number>>>({});
+  const manualExtendedFxBoostsRef = useRef<Partial<Record<ExtendedFxKey, number>>>({});
   const heldFxPadsRef = useRef<Set<FxPadKey>>(new Set());
   const heldSamplerPadsRef = useRef<Set<SamplerPadKey>>(new Set());
+  const heldExtendedFxRef = useRef<Set<ExtendedFxKey>>(new Set());
+  const manualKnobsRef = useRef<Record<MixerKnobKey, number>>({
+    hi: 0,
+    mid: 0,
+    low: 0,
+    filter: 0,
+  });
+  const heldKnobKeysRef = useRef<Set<MixerKnobKey>>(new Set());
+  const arrowHeldRef = useRef<{ up: boolean; down: boolean }>({ up: false, down: false });
   const burstSignalRef = useRef<number>(0);
+
+  const [deckAControl, setDeckAControl] = useState<DeckPlatterControl>({ spinDir: 0, stopped: false });
+  const [deckBControl, setDeckBControl] = useState<DeckPlatterControl>({ spinDir: 0, stopped: false });
 
   const metricsRef = useRef<AudioMetrics>({
     bass: 0,
@@ -304,6 +335,41 @@ export const LiveDeckPage: React.FC<Props> = ({
     };
   }, []);
 
+  const applyKnobValue = useCallback(
+    (knob: MixerKnobKey, rawVal: number) => {
+      const clamped = Math.max(-1, Math.min(1, rawVal));
+      if (Math.abs(clamped) > 0.01) {
+        ensureAudioGraph();
+      }
+      manualKnobsRef.current[knob] = clamped;
+      setManualKnobs({ ...manualKnobsRef.current });
+      if (knob === 'filter') {
+        setLiveFilter(clamped);
+        liveEngineRef.current?.setMasterFilter(clamped);
+      } else {
+        liveEngineRef.current?.setEqBand(knob, clamped);
+      }
+    },
+    [ensureAudioGraph],
+  );
+
+  const resetKnob = useCallback(
+    (knob: MixerKnobKey) => {
+      applyKnobValue(knob, 0);
+    },
+    [applyKnobValue],
+  );
+
+  const resetAllKnobs = useCallback(() => {
+    manualKnobsRef.current = { hi: 0, mid: 0, low: 0, filter: 0 };
+    setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
+    setLiveFilter(0);
+    liveEngineRef.current?.setEqBand('hi', 0);
+    liveEngineRef.current?.setEqBand('mid', 0);
+    liveEngineRef.current?.setEqBand('low', 0);
+    liveEngineRef.current?.setMasterFilter(0);
+  }, []);
+
   const toggleLiveJam = useCallback(() => {
     ensureAudioGraph();
     setLiveJamEnabled((prev) => {
@@ -311,6 +377,8 @@ export const LiveDeckPage: React.FC<Props> = ({
       liveJamEnabledRef.current = next;
       liveEngineRef.current?.setEnabled(next);
       if (!next) {
+        manualKnobsRef.current = { hi: 0, mid: 0, low: 0, filter: 0 };
+        setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
         setLiveFilter(0);
         setLiveLowKill(false);
       }
@@ -318,18 +386,21 @@ export const LiveDeckPage: React.FC<Props> = ({
     });
   }, [ensureAudioGraph]);
 
-  const handleLiveFilterChange = useCallback((val: number) => {
-    setLiveFilter(val);
-    liveEngineRef.current?.setMasterFilter(val);
-  }, []);
+  const handleLiveFilterChange = useCallback(
+    (val: number) => {
+      applyKnobValue('filter', val);
+    },
+    [applyKnobValue],
+  );
 
   const handleToggleLowKill = useCallback(() => {
+    ensureAudioGraph();
     setLiveLowKill((prev) => {
       const next = !prev;
       liveEngineRef.current?.setLowKill(next);
       return next;
     });
-  }, []);
+  }, [ensureAudioGraph]);
 
   const handleSamplerVolChange = useCallback((val: number) => {
     setLiveSamplerVol(val);
@@ -339,6 +410,8 @@ export const LiveDeckPage: React.FC<Props> = ({
   const handleStopLiveFx = useCallback(() => {
     liveEngineRef.current?.stopAllSamples();
     liveEngineRef.current?.resetAllFx();
+    manualKnobsRef.current = { hi: 0, mid: 0, low: 0, filter: 0 };
+    setManualKnobs({ hi: 0, mid: 0, low: 0, filter: 0 });
     setLiveFilter(0);
     setLiveLowKill(false);
   }, []);
@@ -350,12 +423,96 @@ export const LiveDeckPage: React.FC<Props> = ({
     }
   }, [volume, muted]);
 
-  // 60fps Choreography + Throttled React UI update (~18Hz) + Real-Time Stage Telemetry (~33Hz)
+  // 60fps Choreography + Throttled React UI update (~18Hz) + Background-Tab-Proof Stage Telemetry (60fps)
   useEffect(() => {
     let rafId = 0;
     let lastUiUpdate = 0;
     let lastStagePush = 0;
     let lastTs = performance.now();
+
+    const publishStageTelemetry = (now: number, t: number, nextState: LiveDeckState) => {
+      if (!stageSyncRef.current) return;
+      const audioEl = audioRef.current;
+      const playing = isPlayingRef.current || Boolean(audioEl && !audioEl.paused && !audioEl.ended);
+      const env = stageEnvelopeRef.current;
+      const useLookahead = Boolean(env && playing && !liveJamEnabledRef.current);
+      let sendBass: number;
+      let sendMid: number;
+      let sendHigh: number;
+      let sendKick: number;
+      let sendBins: number[];
+
+      if (useLookahead && env) {
+        const sample = env.sampleAt(t, stageSyncOffsetMsRef.current);
+        const isNewKick =
+          sample.kick && sample.kickFrameIndex !== lastEnvKickFrameRef.current;
+        if (isNewKick) {
+          lastEnvKickFrameRef.current = sample.kickFrameIndex;
+          envKickSeqRef.current += 1;
+        } else if (!sample.kick) {
+          lastEnvKickFrameRef.current = -1;
+        }
+        sendBass = sample.bass;
+        sendMid = sample.mid;
+        sendHigh = sample.high;
+        sendKick = isNewKick ? 1.0 : 0.0;
+        sendBins = buildLookaheadBins(sample, stageFftRef.current, t, lookaheadBinsRef.current);
+
+        // Share exact same Lookahead Envelope with LiveDeckPage's own AudioVisualizerCanvas
+        lookaheadVisualRef.current = {
+          active: true,
+          bass: sendBass,
+          mid: sendMid,
+          high: sendHigh,
+          kickSeq: envKickSeqRef.current,
+          bins: sendBins,
+        };
+      } else {
+        const m = metricsRef.current;
+        sendBass = m.rawBass ?? m.bass;
+        sendMid = m.rawMid ?? m.mid;
+        sendHigh = m.rawHigh ?? m.high;
+        sendKick = m.instantKick ?? m.kickFlash;
+        sendBins = stageFftRef.current;
+        if (lookaheadVisualRef.current) {
+          lookaheadVisualRef.current.active = false;
+        }
+      }
+
+      if (now - lastStagePush >= 14 || sendKick > 0.5) {
+        lastStagePush = now;
+        const m = metricsRef.current;
+        const primaryDeck =
+          nextState.deckA.levelWeight >= nextState.deckB.levelWeight
+            ? nextState.deckA
+            : nextState.deckB;
+        stageSeqRef.current += 1;
+        stageSyncRef.current.sendTelemetry({
+          type: 'telemetry',
+          seq: stageSeqRef.current,
+          ts: Date.now(),
+          project: projectName,
+          isPlaying: playing,
+          bpm: nextState.masterBpm || primaryDeck.track?.bpm || 136,
+          beatPhase: nextState.beatPhase,
+          beatIndex: nextState.beatIndex,
+          barNumber: nextState.barNumber,
+          bass: sendBass,
+          mid: sendMid,
+          high: sendHigh,
+          rms: useLookahead ? Math.min(1, sendBass * 0.5 + sendMid * 0.35 + sendHigh * 0.15) : m.rms,
+          kickFlash: sendKick,
+          transitionIntensity: nextState.transitionMoodIntensity,
+          activeTransition: nextState.activeTransition?.base_transition ?? null,
+          activeFxLabels: nextState.activeFxLabels,
+          activeTrackTitle: primaryDeck.track?.title ?? '',
+          camelot: primaryDeck.track?.camelot ?? null,
+          burstSignal: burstSignalRef.current,
+          preAnalyzed: useLookahead,
+          bins: sendBins,
+        });
+      }
+    };
 
     const loop = (now: number) => {
       rafId = window.requestAnimationFrame(loop);
@@ -394,6 +551,46 @@ export const LiveDeckPage: React.FC<Props> = ({
           delete sBoosts[key];
         }
       }
+      const extBoosts = manualExtendedFxBoostsRef.current;
+      for (const heldKey of heldExtendedFxRef.current) {
+        extBoosts[heldKey] = 1.0;
+        hasBoost = true;
+      }
+      for (const key of Object.keys(extBoosts) as ExtendedFxKey[]) {
+        if (heldExtendedFxRef.current.has(key)) continue;
+        const nextVal = Math.max(0, (extBoosts[key] ?? 0) - dt * 2.2);
+        if (nextVal > 0.01) {
+          extBoosts[key] = nextVal;
+          hasBoost = true;
+        } else {
+          delete extBoosts[key];
+        }
+      }
+
+      // Smooth 60fps rotary knob turning while holding knob hotkey + ArrowUp/ArrowDown
+      const arrowDir = (arrowHeldRef.current.up ? 1 : 0) - (arrowHeldRef.current.down ? 1 : 0);
+      if (heldKnobKeysRef.current.size > 0 && arrowDir !== 0) {
+        const KNOB_TURN_SPEED = 1.6; // units per second (-1..+1 in ~1.25s)
+        const delta = arrowDir * dt * KNOB_TURN_SPEED;
+        let knobChanged = false;
+        for (const knob of heldKnobKeysRef.current) {
+          const prevVal = manualKnobsRef.current[knob];
+          const nextVal = Math.max(-1, Math.min(1, prevVal + delta));
+          if (Math.abs(nextVal - prevVal) > 1e-5) {
+            manualKnobsRef.current[knob] = nextVal;
+            knobChanged = true;
+            if (knob === 'filter') {
+              liveEngineRef.current?.setMasterFilter(nextVal);
+              setLiveFilter(nextVal);
+            } else {
+              liveEngineRef.current?.setEqBand(knob, nextVal);
+            }
+          }
+        }
+        if (knobChanged) {
+          setManualKnobs({ ...manualKnobsRef.current });
+        }
+      }
 
       const audioEl = audioRef.current;
       const t =
@@ -402,7 +599,15 @@ export const LiveDeckPage: React.FC<Props> = ({
           : audioEl
           ? audioEl.currentTime
           : 0;
-      const nextState = computeLiveDeckState(t, payloadRef.current, isPlayingRef.current, boosts, sBoosts);
+      const playing = isPlayingRef.current || Boolean(audioEl && !audioEl.paused && !audioEl.ended);
+      const nextState = computeLiveDeckState(
+        t,
+        payloadRef.current,
+        playing,
+        boosts,
+        sBoosts,
+        extBoosts,
+      );
       deckStateRef.current = nextState;
 
       if (now - lastUiUpdate >= 55 || hasBoost) {
@@ -411,79 +616,61 @@ export const LiveDeckPage: React.FC<Props> = ({
         setDeckState(nextState);
       }
 
-      // Stream zero-lag audio & beat telemetry at full 60fps to Stage LED
-      // Uses pre-analyzed zero-phase Lookahead Envelope whenever playing normally (not Live Jam),
-      // falling back seamlessly to live FFT when Live Jam FX / Low-Kill is active.
-      if (stageSyncRef.current) {
-        const env = stageEnvelopeRef.current;
-        const useLookahead = Boolean(env && isPlayingRef.current && !liveJamEnabledRef.current);
-        let sendBass: number;
-        let sendMid: number;
-        let sendHigh: number;
-        let sendKick: number;
-        let sendBins: number[];
-
-        if (useLookahead && env) {
-          const sample = env.sampleAt(t, stageSyncOffsetMsRef.current);
-          const isNewKick =
-            sample.kick && sample.kickFrameIndex !== lastEnvKickFrameRef.current;
-          if (isNewKick) {
-            lastEnvKickFrameRef.current = sample.kickFrameIndex;
-          } else if (!sample.kick) {
-            lastEnvKickFrameRef.current = -1;
-          }
-          sendBass = sample.bass;
-          sendMid = sample.mid;
-          sendHigh = sample.high;
-          sendKick = isNewKick ? 1.0 : 0.0;
-          sendBins = buildLookaheadBins(sample, stageFftRef.current, t, lookaheadBinsRef.current);
-        } else {
-          const m = metricsRef.current;
-          sendBass = m.rawBass ?? m.bass;
-          sendMid = m.rawMid ?? m.mid;
-          sendHigh = m.rawHigh ?? m.high;
-          sendKick = m.instantKick ?? m.kickFlash;
-          sendBins = stageFftRef.current;
-        }
-
-        if (now - lastStagePush >= 14 || sendKick > 0.5) {
-          lastStagePush = now;
-          const m = metricsRef.current;
-          const primaryDeck =
-            nextState.deckA.levelWeight >= nextState.deckB.levelWeight
-              ? nextState.deckA
-              : nextState.deckB;
-          stageSeqRef.current += 1;
-          stageSyncRef.current.sendTelemetry({
-            type: 'telemetry',
-            seq: stageSeqRef.current,
-            ts: Date.now(),
-            project: projectName,
-            isPlaying: isPlayingRef.current,
-            bpm: nextState.masterBpm || primaryDeck.track?.bpm || 136,
-            beatPhase: nextState.beatPhase,
-            beatIndex: nextState.beatIndex,
-            barNumber: nextState.barNumber,
-            bass: sendBass,
-            mid: sendMid,
-            high: sendHigh,
-            rms: useLookahead ? Math.min(1, sendBass * 0.5 + sendMid * 0.35 + sendHigh * 0.15) : m.rms,
-            kickFlash: sendKick,
-            transitionIntensity: nextState.transitionMoodIntensity,
-            activeTransition: nextState.activeTransition?.base_transition ?? null,
-            activeFxLabels: nextState.activeFxLabels,
-            activeTrackTitle: primaryDeck.track?.title ?? '',
-            camelot: primaryDeck.track?.camelot ?? null,
-            burstSignal: burstSignalRef.current,
-            preAnalyzed: useLookahead,
-            bins: sendBins,
-          });
-        }
-      }
+      publishStageTelemetry(now, t, nextState);
     };
 
+    // Background-tab-safe 60fps worker heartbeat: keeps Stage LED streaming at 60fps
+    // even when the LiveDeck tab is in the background or minimized (where browsers pause rAF).
+    let bgWorker: Worker | null = null;
+    let bgWorkerUrl: string | null = null;
+    let bgInterval: number | null = null;
+
+    const onBackgroundTick = () => {
+      const now = performance.now();
+      if (now - lastStagePush < 24) return; // rAF is actively running in foreground
+      const audioEl = audioRef.current;
+      const t =
+        pendingSeekRef.current !== null
+          ? pendingSeekRef.current
+          : audioEl
+          ? audioEl.currentTime
+          : 0;
+      const playing = isPlayingRef.current || Boolean(audioEl && !audioEl.paused && !audioEl.ended);
+      const nextState = computeLiveDeckState(
+        t,
+        payloadRef.current,
+        playing,
+        manualBoostsRef.current,
+        manualSamplerBoostsRef.current,
+        manualExtendedFxBoostsRef.current,
+      );
+      deckStateRef.current = nextState;
+      publishStageTelemetry(now, t, nextState);
+    };
+
+    try {
+      const workerCode = 'setInterval(() => postMessage(1), 16);';
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      bgWorkerUrl = URL.createObjectURL(blob);
+      bgWorker = new Worker(bgWorkerUrl);
+      bgWorker.onmessage = onBackgroundTick;
+    } catch {
+      bgInterval = window.setInterval(onBackgroundTick, 33);
+    }
+
     rafId = window.requestAnimationFrame(loop);
-    return () => window.cancelAnimationFrame(rafId);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (bgWorker) {
+        bgWorker.terminate();
+      }
+      if (bgWorkerUrl) {
+        URL.revokeObjectURL(bgWorkerUrl);
+      }
+      if (bgInterval !== null) {
+        window.clearInterval(bgInterval);
+      }
+    };
   }, [projectName]);
 
   const togglePlay = useCallback(async () => {
@@ -520,6 +707,7 @@ export const LiveDeckPage: React.FC<Props> = ({
       isPlayingRef.current,
       manualBoostsRef.current,
       manualSamplerBoostsRef.current,
+      manualExtendedFxBoostsRef.current,
     );
     deckStateRef.current = st;
     setDeckState(st);
@@ -564,11 +752,8 @@ export const LiveDeckPage: React.FC<Props> = ({
   );
 
   const releasePad = useCallback((key: FxPadKey) => {
-    if (!heldFxPadsRef.current.has(key)) return;
     heldFxPadsRef.current.delete(key);
-    if (liveJamEnabledRef.current) {
-      liveEngineRef.current?.releaseFxPad(key);
-    }
+    liveEngineRef.current?.releaseFxPad(key);
   }, []);
 
   const pressSampler = useCallback(
@@ -586,11 +771,63 @@ export const LiveDeckPage: React.FC<Props> = ({
   );
 
   const releaseSampler = useCallback((key: SamplerPadKey) => {
-    if (!heldSamplerPadsRef.current.has(key)) return;
     heldSamplerPadsRef.current.delete(key);
-    if (liveJamEnabledRef.current) {
-      liveEngineRef.current?.releaseSamplerPad(key);
+    liveEngineRef.current?.releaseSamplerPad(key);
+  }, []);
+
+  const pressExtFx = useCallback(
+    (key: ExtendedFxKey) => {
+      if (heldExtendedFxRef.current.has(key)) return;
+      const def = EXTENDED_FX_DEFS.find((d) => d.key === key);
+      heldExtendedFxRef.current.add(key);
+      manualExtendedFxBoostsRef.current[key] = 1.0;
+      burstSignalRef.current += 1;
+      if (def && liveJamEnabledRef.current) {
+        ensureAudioGraph();
+        liveEngineRef.current?.startFxPad(def.padKey, deckStateRef.current.masterBpm || 136);
+      }
+    },
+    [ensureAudioGraph],
+  );
+
+  const releaseExtFx = useCallback((key: ExtendedFxKey) => {
+    if (!heldExtendedFxRef.current.has(key)) return;
+    const def = EXTENDED_FX_DEFS.find((d) => d.key === key);
+    heldExtendedFxRef.current.delete(key);
+    if (def) {
+      const stillHeldForParent =
+        heldFxPadsRef.current.has(def.padKey) ||
+        Array.from(heldExtendedFxRef.current).some((other) => {
+          const otherDef = EXTENDED_FX_DEFS.find((d) => d.key === other);
+          return otherDef?.padKey === def.padKey;
+        });
+      if (!stillHeldForParent) {
+        liveEngineRef.current?.releaseFxPad(def.padKey);
+      }
     }
+  }, []);
+
+  const setDeckSpin = useCallback(
+    (deck: 'A' | 'B', dir: -1 | 0 | 1) => {
+      const setter = deck === 'A' ? setDeckAControl : setDeckBControl;
+      setter((prev) => (prev.spinDir === dir ? prev : { ...prev, spinDir: dir }));
+      if (dir !== 0) {
+        burstSignalRef.current += 1;
+        if (dir === -1 && liveJamEnabledRef.current) {
+          ensureAudioGraph();
+          liveEngineRef.current?.startFxPad('brake_spin', deckStateRef.current.masterBpm || 136);
+        }
+      } else if (liveJamEnabledRef.current && !heldFxPadsRef.current.has('brake_spin')) {
+        liveEngineRef.current?.releaseFxPad('brake_spin');
+      }
+    },
+    [ensureAudioGraph],
+  );
+
+  const toggleDeckStop = useCallback((deck: 'A' | 'B') => {
+    const setter = deck === 'A' ? setDeckAControl : setDeckBControl;
+    setter((prev) => ({ ...prev, stopped: !prev.stopped }));
+    burstSignalRef.current += 1;
   }, []);
 
   const releaseAllHeld = useCallback(() => {
@@ -600,7 +837,17 @@ export const LiveDeckPage: React.FC<Props> = ({
     for (const k of Array.from(heldSamplerPadsRef.current)) {
       releaseSampler(k);
     }
-  }, [releasePad, releaseSampler]);
+    for (const k of Array.from(heldExtendedFxRef.current)) {
+      releaseExtFx(k);
+    }
+    if (heldKnobKeysRef.current.size > 0) {
+      heldKnobKeysRef.current.clear();
+      setHeldKnobMap({ hi: false, mid: false, low: false, filter: false });
+    }
+    arrowHeldRef.current = { up: false, down: false };
+    setDeckAControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
+    setDeckBControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
+  }, [releasePad, releaseSampler, releaseExtFx]);
 
   // One-shot trigger for MixCueNotification quick-tap badge
   const triggerPadOneShot = useCallback(
@@ -625,22 +872,145 @@ export const LiveDeckPage: React.FC<Props> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Keyboard shortcuts (Momentary press-and-hold for 1–8 FX pads and Q–I Sampler pads)
+  // Keyboard & global pointer-up shortcuts (Momentary press-and-hold for 1–8 FX pads and Q–I Sampler pads)
   useEffect(() => {
+    const resolveFxPadFromEvent = (e: KeyboardEvent) => {
+      if (e.code.startsWith('Digit') && e.code.length === 6) {
+        const idx = Number(e.code.charAt(5)) - 1;
+        if (idx >= 0 && idx < FX_PAD_DEFS.length) return FX_PAD_DEFS[idx];
+      }
+      if (e.key >= '1' && e.key <= '8') {
+        return FX_PAD_DEFS[Number(e.key) - 1] ?? null;
+      }
+      return null;
+    };
+
+    const resolveSamplerPadFromEvent = (e: KeyboardEvent) => {
+      if (e.code.startsWith('Key') && e.code.length === 4) {
+        const ch = e.code.charAt(3).toUpperCase();
+        const found = SAMPLER_PAD_DEFS.find((p) => p.hotkey === ch);
+        if (found) return found;
+      }
+      const upper = e.key.toUpperCase();
+      return SAMPLER_PAD_DEFS.find((p) => p.hotkey === upper) ?? null;
+    };
+
+    const resolveExtFxFromEvent = (e: KeyboardEvent) => {
+      if (e.code.startsWith('Key') && e.code.length === 4) {
+        const ch = e.code.charAt(3).toUpperCase();
+        const found = EXTENDED_FX_DEFS.find((p) => p.hotkey === ch);
+        if (found) return found;
+      }
+      const upper = e.key.toUpperCase();
+      return EXTENDED_FX_DEFS.find((p) => p.hotkey === upper) ?? null;
+    };
+
+    const resolveDeckActionFromEvent = (
+      e: KeyboardEvent,
+    ): { deck: 'A' | 'B'; action: 'backspin' | 'stop' | 'fwd' } | null => {
+      switch (e.code) {
+        case 'KeyZ':
+          return { deck: 'A', action: 'backspin' };
+        case 'KeyX':
+          return { deck: 'A', action: 'stop' };
+        case 'KeyC':
+          return { deck: 'A', action: 'fwd' };
+        case 'Comma':
+          return { deck: 'B', action: 'backspin' };
+        case 'Period':
+          return { deck: 'B', action: 'stop' };
+        case 'Slash':
+          return { deck: 'B', action: 'fwd' };
+        default:
+          break;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === 'z') return { deck: 'A', action: 'backspin' };
+      if (lower === 'x') return { deck: 'A', action: 'stop' };
+      if (lower === 'c') return { deck: 'A', action: 'fwd' };
+      if (e.key === ',') return { deck: 'B', action: 'backspin' };
+      if (e.key === '.') return { deck: 'B', action: 'stop' };
+      if (e.key === '/') return { deck: 'B', action: 'fwd' };
+      return null;
+    };
+
+    const resolveKnobFromEvent = (e: KeyboardEvent): MixerKnobKey | null => {
+      if (e.code === 'Digit9' || e.key === '9') return 'hi';
+      if (e.code === 'Digit0' || e.key === '0') return 'mid';
+      if (e.code === 'Minus' || e.key === '-') return 'low';
+      if (e.code === 'Equal' || e.key === '=') return 'filter';
+      return null;
+    };
+
+    const syncHeldKnobState = () => {
+      setHeldKnobMap({
+        hi: heldKnobKeysRef.current.has('hi'),
+        mid: heldKnobKeysRef.current.has('mid'),
+        low: heldKnobKeysRef.current.has('low'),
+        filter: heldKnobKeysRef.current.has('filter'),
+      });
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      // Hold knob hotkey (9=HI, 0=MID, -=LOW, ==FILTER) + hold ArrowUp/ArrowDown to turn smoothly
+      const knobKey = resolveKnobFromEvent(e);
+      if (knobKey) {
+        e.preventDefault();
+        if (!heldKnobKeysRef.current.has(knobKey)) {
+          heldKnobKeysRef.current.add(knobKey);
+          syncHeldKnobState();
+          ensureAudioGraph();
+        }
+        return;
+      }
+
+      if (e.code === 'ArrowUp' || e.key === 'ArrowUp') {
+        if (heldKnobKeysRef.current.size > 0) {
+          e.preventDefault();
+          arrowHeldRef.current.up = true;
+          if (!e.repeat) {
+            for (const k of heldKnobKeysRef.current) {
+              applyKnobValue(k, manualKnobsRef.current[k] + 0.035);
+            }
+          }
+          return;
+        }
+      } else if (e.code === 'ArrowDown' || e.key === 'ArrowDown') {
+        if (heldKnobKeysRef.current.size > 0) {
+          e.preventDefault();
+          arrowHeldRef.current.down = true;
+          if (!e.repeat) {
+            for (const k of heldKnobKeysRef.current) {
+              applyKnobValue(k, manualKnobsRef.current[k] - 0.035);
+            }
+          }
+          return;
+        }
+      } else if (
+        (e.code === 'Backspace' || e.code === 'Delete' || e.key === 'Backspace') &&
+        heldKnobKeysRef.current.size > 0
+      ) {
+        e.preventDefault();
+        for (const k of heldKnobKeysRef.current) {
+          resetKnob(k);
+        }
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
         if (!e.repeat) void togglePlay();
-      } else if (e.key === 'n' || e.key === 'N') {
+      } else if (e.code === 'KeyN' || e.key === 'n' || e.key === 'N') {
         e.preventDefault();
         if (!e.repeat) jumpNextTransition();
-      } else if (e.key === 'p' || e.key === 'P') {
+      } else if (e.code === 'KeyP' || e.key === 'p' || e.key === 'P') {
         e.preventDefault();
         if (!e.repeat) jumpTrackDelta(-1);
-      } else if (e.key === 'v' || e.key === 'V') {
+      } else if (e.code === 'KeyV' || e.key === 'v' || e.key === 'V') {
         e.preventDefault();
         if (!e.repeat) {
           setVisMode((prev) => {
@@ -648,51 +1018,119 @@ export const LiveDeckPage: React.FC<Props> = ({
             return VIS_MODES[(idx + 1) % VIS_MODES.length].id;
           });
         }
-      } else if (e.key === 'f' || e.key === 'F') {
+      } else if (e.code === 'KeyF' || e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         if (!e.repeat) toggleFullscreen();
-      } else if (e.key === 'Escape' && liveJamEnabledRef.current) {
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         releaseAllHeld();
-        handleStopLiveFx();
-      } else if (e.key >= '1' && e.key <= '8') {
-        if (e.repeat) return;
-        const pad = FX_PAD_DEFS[Number(e.key) - 1];
-        if (pad) {
-          pressPad(pad.key);
+        setDeckAControl({ spinDir: 0, stopped: false });
+        setDeckBControl({ spinDir: 0, stopped: false });
+        resetAllKnobs();
+        if (liveJamEnabledRef.current) {
+          handleStopLiveFx();
         }
       } else {
         if (e.repeat) return;
-        const upper = e.key.toUpperCase();
-        const sPad = SAMPLER_PAD_DEFS.find((p) => p.hotkey === upper);
+        const deckAction = resolveDeckActionFromEvent(e);
+        if (deckAction) {
+          e.preventDefault();
+          if (deckAction.action === 'stop') {
+            toggleDeckStop(deckAction.deck);
+          } else {
+            setDeckSpin(deckAction.deck, deckAction.action === 'backspin' ? -1 : 1);
+          }
+          return;
+        }
+        const fxPad = resolveFxPadFromEvent(e);
+        if (fxPad) {
+          pressPad(fxPad.key);
+          return;
+        }
+        const sPad = resolveSamplerPadFromEvent(e);
         if (sPad) {
           pressSampler(sPad.key);
+          return;
+        }
+        const extFx = resolveExtFxFromEvent(e);
+        if (extFx) {
+          pressExtFx(extFx.key);
         }
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key >= '1' && e.key <= '8') {
-        const pad = FX_PAD_DEFS[Number(e.key) - 1];
-        if (pad) {
-          releasePad(pad.key);
+      const knobKey = resolveKnobFromEvent(e);
+      if (knobKey) {
+        if (heldKnobKeysRef.current.delete(knobKey)) {
+          syncHeldKnobState();
         }
-      } else {
-        const upper = e.key.toUpperCase();
-        const sPad = SAMPLER_PAD_DEFS.find((p) => p.hotkey === upper);
-        if (sPad) {
-          releaseSampler(sPad.key);
-        }
+        return;
       }
+      if (e.code === 'ArrowUp' || e.key === 'ArrowUp') {
+        arrowHeldRef.current.up = false;
+        return;
+      }
+      if (e.code === 'ArrowDown' || e.key === 'ArrowDown') {
+        arrowHeldRef.current.down = false;
+        return;
+      }
+      const deckAction = resolveDeckActionFromEvent(e);
+      if (deckAction && deckAction.action !== 'stop') {
+        setDeckSpin(deckAction.deck, 0);
+        return;
+      }
+      const fxPad = resolveFxPadFromEvent(e);
+      if (fxPad) {
+        releasePad(fxPad.key);
+        return;
+      }
+      const sPad = resolveSamplerPadFromEvent(e);
+      if (sPad) {
+        releaseSampler(sPad.key);
+        return;
+      }
+      const extFx = resolveExtFxFromEvent(e);
+      if (extFx) {
+        releaseExtFx(extFx.key);
+      }
+    };
+
+    const onGlobalRelease = () => {
+      if (
+        heldFxPadsRef.current.size > 0 ||
+        heldSamplerPadsRef.current.size > 0 ||
+        heldExtendedFxRef.current.size > 0 ||
+        heldKnobKeysRef.current.size > 0 ||
+        arrowHeldRef.current.up ||
+        arrowHeldRef.current.down
+      ) {
+        releaseAllHeld();
+      } else {
+        setDeckAControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
+        setDeckBControl((prev) => (prev.spinDir === 0 ? prev : { ...prev, spinDir: 0 }));
+      }
+    };
+
+    const onVisChange = () => {
+      if (document.hidden) onGlobalRelease();
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', releaseAllHeld);
+    window.addEventListener('pointerup', onGlobalRelease);
+    window.addEventListener('pointercancel', onGlobalRelease);
+    window.addEventListener('mouseup', onGlobalRelease);
+    window.addEventListener('blur', onGlobalRelease);
+    document.addEventListener('visibilitychange', onVisChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', releaseAllHeld);
+      window.removeEventListener('pointerup', onGlobalRelease);
+      window.removeEventListener('pointercancel', onGlobalRelease);
+      window.removeEventListener('mouseup', onGlobalRelease);
+      window.removeEventListener('blur', onGlobalRelease);
+      document.removeEventListener('visibilitychange', onVisChange);
     };
   }, [
     togglePlay,
@@ -704,7 +1142,15 @@ export const LiveDeckPage: React.FC<Props> = ({
     releasePad,
     pressSampler,
     releaseSampler,
+    pressExtFx,
+    releaseExtFx,
+    setDeckSpin,
+    toggleDeckStop,
     releaseAllHeld,
+    ensureAudioGraph,
+    applyKnobValue,
+    resetKnob,
+    resetAllKnobs,
   ]);
 
   const totalDuration = duration || payload?.duration_sec || 1;
@@ -1087,42 +1533,30 @@ export const LiveDeckPage: React.FC<Props> = ({
           metricsRef={metricsRef}
           burstSignalRef={burstSignalRef}
           stageFftRef={stageFftRef}
+          lookaheadRef={lookaheadVisualRef}
         />
 
-        {/* Subtle HUD Overlay on Visualizer */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between p-3.5">
-          <div className="rounded-xl border border-zinc-800/70 bg-zinc-950/75 px-3 py-1.5 backdrop-blur-md">
-            <div className="text-[9px] font-black uppercase tracking-widest text-cyan-400">
-              NOW PLAYING
+        {/* Live Transition HUD Badge on Visualizer */}
+        {activeTr && (
+          <div className="pointer-events-none absolute left-1/2 top-3.5 z-20 hidden -translate-x-1/2 flex-col items-center gap-1 md:flex">
+            <div className="inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-400/70 bg-fuchsia-600/30 px-3 py-1 text-xs font-black tracking-wider text-fuchsia-100 shadow-[0_0_24px_rgba(232,121,249,0.55)] backdrop-blur-md animate-pulse">
+              <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+              LIVE MIX: {BASE_TRANSITION_LABELS[activeTr.base_transition]}
             </div>
-            <div className="max-w-xs sm:max-w-md truncate text-xs font-bold text-zinc-100">
-              {deckState.deckA.levelWeight >= deckState.deckB.levelWeight
-                ? deckState.deckA.track?.title || '—'
-                : deckState.deckB.track?.title || '—'}
-            </div>
-          </div>
-
-          {activeTr && (
-            <div className="hidden md:flex flex-col items-center gap-1 absolute left-1/2 top-3.5 -translate-x-1/2">
-              <div className="inline-flex items-center gap-1.5 rounded-xl border border-fuchsia-400/70 bg-fuchsia-600/30 px-3 py-1 text-xs font-black tracking-wider text-fuchsia-100 shadow-[0_0_24px_rgba(232,121,249,0.55)] backdrop-blur-md animate-pulse">
-                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                LIVE MIX: {BASE_TRANSITION_LABELS[activeTr.base_transition]}
+            {deckState.activeFxLabels.length > 0 && (
+              <div className="flex flex-wrap justify-center gap-1">
+                {deckState.activeFxLabels.map((lbl) => (
+                  <span
+                    key={lbl}
+                    className="rounded-md border border-cyan-400/50 bg-zinc-950/80 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-200"
+                  >
+                    {lbl}
+                  </span>
+                ))}
               </div>
-              {deckState.activeFxLabels.length > 0 && (
-                <div className="flex flex-wrap justify-center gap-1">
-                  {deckState.activeFxLabels.map((lbl) => (
-                    <span
-                      key={lbl}
-                      className="rounded-md border border-cyan-400/50 bg-zinc-950/80 px-2 py-0.5 font-mono text-[10px] font-bold text-cyan-200"
-                    >
-                      {lbl}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
 
         {/* Center Play Prompt Overlay when Paused at 0:00 */}
         {!isPlaying && currentTime < 0.5 && (
@@ -1157,6 +1591,11 @@ export const LiveDeckPage: React.FC<Props> = ({
           isPlaying={isPlaying}
           metricsRef={metricsRef}
           onTogglePlay={() => void togglePlay()}
+          platterControl={deckAControl}
+          hotkeys={{ backspin: 'Z', stop: 'X', spinFwd: 'C' }}
+          onSpinStart={(dir) => setDeckSpin('A', dir)}
+          onSpinEnd={() => setDeckSpin('A', 0)}
+          onToggleStop={() => toggleDeckStop('A')}
         />
 
         <DjMixerCenter
@@ -1164,6 +1603,10 @@ export const LiveDeckPage: React.FC<Props> = ({
           metricsRef={metricsRef}
           onPressPad={pressPad}
           onReleasePad={releasePad}
+          manualKnobs={manualKnobs}
+          heldKnobs={heldKnobMap}
+          onKnobChange={applyKnobValue}
+          onKnobReset={resetKnob}
         />
 
         <JogWheelDeck
@@ -1171,6 +1614,11 @@ export const LiveDeckPage: React.FC<Props> = ({
           isPlaying={isPlaying}
           metricsRef={metricsRef}
           onTogglePlay={() => void togglePlay()}
+          platterControl={deckBControl}
+          hotkeys={{ backspin: ',', stop: '.', spinFwd: '/' }}
+          onSpinStart={(dir) => setDeckSpin('B', dir)}
+          onSpinEnd={() => setDeckSpin('B', 0)}
+          onToggleStop={() => toggleDeckStop('B')}
         />
 
         <div className="hidden xl:flex min-h-0 flex-col [&>*]:min-h-0 [&>*]:flex-1">
@@ -1179,6 +1627,8 @@ export const LiveDeckPage: React.FC<Props> = ({
             timeline={payload.timeline}
             onPressPad={pressPad}
             onReleasePad={releasePad}
+            onPressExtFx={pressExtFx}
+            onReleaseExtFx={releaseExtFx}
             onJumpToTrack={seekTo}
           />
         </div>
@@ -1365,9 +1815,12 @@ export const LiveDeckPage: React.FC<Props> = ({
                 <span className="hidden xl:inline text-[10px] text-zinc-500">
                   {t('live.shortcutsPrefix')}{' '}
                   <strong className="text-zinc-300">Space</strong> {t('live.scPlay')} •{' '}
-                  <strong className="text-zinc-300">N</strong> {t('live.scMix')} •{' '}
-                  <strong className="text-zinc-300">V</strong> {t('live.scVis')} •{' '}
+                  <strong className="text-zinc-300">Z/X/C</strong> {t('live.scDeckA')} •{' '}
+                  <strong className="text-zinc-300">, / . / /</strong> {t('live.scDeckB')} •{' '}
                   <strong className="text-zinc-300">1–8</strong> {t('live.scPads')} •{' '}
+                  <strong className="text-zinc-300">9/0/-/=</strong> {t('live.scKnobs')} •{' '}
+                  <strong className="text-zinc-300">A–L</strong> {t('live.scExtFx')} •{' '}
+                  <strong className="text-zinc-300">N</strong> {t('live.scMix')} •{' '}
                   <strong className="text-zinc-300">F</strong> {t('live.scFs')}
                 </span>
               )}

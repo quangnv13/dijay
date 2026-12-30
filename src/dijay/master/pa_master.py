@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,35 @@ from dijay.models import MasteringProfile
 
 logger = logging.getLogger(__name__)
 _CHUNK_SAMPLES = SAMPLE_RATE * 60
+_DEFAULT_IN_MEMORY_MINUTES = 20
+_MAX_IN_MEMORY_MINUTES = 90
+
+
+def _in_memory_max_frames(sr: int) -> int:
+    """
+    Determine maximum stereo float32 length (frames) to process in RAM.
+    Defaults to 20 min on constrained hosts and scales up to 90 min when ample RAM is free.
+    """
+    avail_bytes: int | None = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        avail_bytes = int(parts[1]) * 1024
+                    break
+    except OSError:
+        avail_bytes = None
+
+    if avail_bytes is None:
+        return sr * 60 * _DEFAULT_IN_MEMORY_MINUTES
+
+    # Stereo float32 is ~21.2 MB/min; in-memory mastering holds ~3 buffers (~65 MB/min) + ~200 MB scratch.
+    budget_mb = max(0.0, (avail_bytes / (1024.0 * 1024.0)) * 0.35 - 256.0)
+    est_minutes = int(budget_mb // 65.0)
+    minutes = max(_DEFAULT_IN_MEMORY_MINUTES, min(_MAX_IN_MEMORY_MINUTES, est_minutes))
+    return sr * 60 * minutes
 
 
 @dataclass(frozen=True)
@@ -300,7 +330,84 @@ def _limit_chunk_4x(
     return down[:, trim_left_1x : trim_left_1x + core_len_1x], next_g_state
 
 
-def true_peak_limit(
+def _prep_limit_chunk_4x(
+    ctx_f64: np.ndarray,
+    trim_left_1x: int,
+    core_len_1x: int,
+    sr: int,
+    lim_ceiling_lin: float,
+    *,
+    lookahead_ms: float = 2.0,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, int, int, bool]:
+    """Phase 1 (GIL-free): 4x upsample, lookahead peak envelope, and block minima for one chunk."""
+    orig_len_1x = ctx_f64.shape[1]
+    at_start = trim_left_1x == 0
+    at_end = (trim_left_1x + core_len_1x) >= orig_len_1x
+    if orig_len_1x > 1:
+        ref_l = min(64, orig_len_1x - 1) if at_start else 0
+        ref_r = min(64, orig_len_1x - 1) if at_end else 0
+        if ref_l > 0 or ref_r > 0:
+            ctx_f64 = np.pad(ctx_f64, ((0, 0), (ref_l, ref_r)), mode="reflect")
+            trim_left_1x += ref_l
+
+    up = resample_poly(ctx_f64, 4, 1, axis=1)
+    peak_4x = np.max(np.abs(up), axis=0)
+    all_below = float(np.max(peak_4x)) <= lim_ceiling_lin
+
+    trim_left_4x = trim_left_1x * 4
+    core_len_4x = core_len_1x * 4
+    trim_right_4x = trim_left_4x + core_len_4x
+
+    req_gain = np.minimum(1.0, lim_ceiling_lin / np.maximum(peak_4x, 1e-12))
+    la_samples_4x = max(5, int(round((lookahead_ms / 1000.0) * 4.0 * float(sr))) | 1)
+    req_look = -maximum_filter1d(-req_gain, size=la_samples_4x, mode="nearest")
+
+    core_req = req_look[trim_left_4x:trim_right_4x]
+    block_sz = 32
+    n_blocks = int(math.ceil(core_len_4x / float(block_sz)))
+    padded_len = n_blocks * block_sz
+    if padded_len > core_len_4x:
+        pad_tail = np.full(padded_len - core_len_4x, float(core_req[-1]), dtype=np.float64)
+        blk_src = np.concatenate([core_req, pad_tail])
+    else:
+        blk_src = core_req
+    block_min = np.min(blk_src.reshape(n_blocks, block_sz), axis=1)
+
+    return up, req_gain, req_look, block_min, trim_left_1x, la_samples_4x, all_below
+
+
+def _finish_limit_chunk_4x(
+    up: np.ndarray,
+    req_gain: np.ndarray,
+    req_look: np.ndarray,
+    g_blocks: np.ndarray | None,
+    trim_left_1x: int,
+    core_len_1x: int,
+    la_samples_4x: int,
+) -> np.ndarray:
+    """Phase 3 (GIL-free): apply smoothed gain curve at 4x and downsample back to 1x float32."""
+    if g_blocks is None:
+        down = resample_poly(up, 1, 4, axis=1)
+        return down[:, trim_left_1x : trim_left_1x + core_len_1x].astype(np.float32)
+
+    trim_left_4x = trim_left_1x * 4
+    core_len_4x = core_len_1x * 4
+    trim_right_4x = trim_left_4x + core_len_4x
+
+    g_core = np.repeat(g_blocks, 32)[:core_len_4x]
+    smooth_win = max(5, min(65, (la_samples_4x // 4) | 1))
+    g_core = uniform_filter1d(g_core, size=smooth_win, mode="nearest")
+    g_core = np.minimum(req_gain[trim_left_4x:trim_right_4x], g_core)
+
+    g_full = req_look.copy()
+    g_full[trim_left_4x:trim_right_4x] = g_core
+
+    limited_up = up * g_full[None, :]
+    down = resample_poly(limited_up, 1, 4, axis=1)
+    return down[:, trim_left_1x : trim_left_1x + core_len_1x].astype(np.float32)
+
+
+def _true_peak_limit_with_tp(
     audio: np.ndarray,
     sr: int = SAMPLE_RATE,
     ceiling_dbtp: float = -1.0,
@@ -309,14 +416,14 @@ def true_peak_limit(
     release_ms: float = 80.0,
     safety_offset_db: float = 0.15,
     gain_db: float = 0.0,
-) -> np.ndarray:
-    """Apply chunked 4x oversampled lookahead True Peak limiting on `(2, N)` `float32`."""
+) -> tuple[np.ndarray, float]:
+    """Apply chunked 4x oversampled lookahead True Peak limiting and return `(limited, post_tp_dbtp)`."""
     buf = validate_stereo_f32(audio, name="audio")
     n_samples = buf.shape[1]
     if n_samples == 0:
-        return buf
+        return buf, -120.0
     if float(np.max(np.abs(buf))) <= 1e-8:
-        return np.zeros_like(buf, dtype=np.float32)
+        return np.zeros_like(buf, dtype=np.float32), -120.0
 
     gain_lin = 10.0 ** (float(gain_db) / 20.0)
     lim_ceiling_lin = 10.0 ** ((float(ceiling_dbtp) - float(safety_offset_db)) / 20.0)
@@ -325,8 +432,14 @@ def true_peak_limit(
     pad = 512
     g_state = 1.0
 
-    for start in range(0, n_samples, _CHUNK_SAMPLES):
-        end = min(n_samples, start + _CHUNK_SAMPLES)
+    sub_chunk = min(_CHUNK_SAMPLES, SAMPLE_RATE * 15)
+    ranges = [
+        (start, min(n_samples, start + sub_chunk))
+        for start in range(0, n_samples, sub_chunk)
+    ]
+
+    if len(ranges) == 1:
+        start, end = ranges[0]
         ctx_start = max(0, start - pad)
         ctx_end = min(n_samples, end + pad)
         ctx = buf[:, ctx_start:ctx_end].astype(np.float64) * gain_lin
@@ -341,16 +454,114 @@ def true_peak_limit(
             release_ms=release_ms,
         )
         out[:, start:end] = core.astype(np.float32)
+    else:
+        batch_size = min(len(ranges), max(1, os.cpu_count() or 4), 8)
+        rel_alpha = math.exp(-32.0 / max(1.0, (release_ms / 1000.0) * 4.0 * float(sr)))
+        one_minus = 1.0 - rel_alpha
+
+        with ThreadPoolExecutor(max_workers=batch_size) as pool:
+            for b_start in range(0, len(ranges), batch_size):
+                batch = ranges[b_start : b_start + batch_size]
+
+                # Phase 1: parallel 4x upsample + lookahead per chunk
+                prep_futs = []
+                for start, end in batch:
+                    ctx_start = max(0, start - pad)
+                    ctx_end = min(n_samples, end + pad)
+                    ctx = buf[:, ctx_start:ctx_end].astype(np.float64) * gain_lin
+                    prep_futs.append(
+                        pool.submit(
+                            _prep_limit_chunk_4x,
+                            ctx,
+                            start - ctx_start,
+                            end - start,
+                            sr,
+                            lim_ceiling_lin,
+                            lookahead_ms=lookahead_ms,
+                        )
+                    )
+                prepped = [f.result() for f in prep_futs]
+
+                # Phase 2: strictly sequential release envelope recurrence across batch
+                g_blocks_list: list[np.ndarray | None] = []
+                for _up, _req_gain, _req_look, block_min, _tl, _la, all_below in prepped:
+                    if all_below and g_state >= 0.999999:
+                        g_blocks_list.append(None)
+                        g_state = 1.0
+                    else:
+                        assert block_min is not None
+                        n_blocks = block_min.shape[0]
+                        g_blocks = np.empty(n_blocks, dtype=np.float64)
+                        g = float(g_state)
+                        for i in range(n_blocks):
+                            target = float(block_min[i])
+                            if target < g:
+                                g = target
+                            else:
+                                g = g * rel_alpha + one_minus * target
+                            g_blocks[i] = g
+                        g_state = g
+                        g_blocks_list.append(g_blocks)
+
+                # Phase 3: parallel gain application + 4x->1x downsample
+                fin_futs = []
+                for (start, end), (up, req_gain, req_look, _bm, trim_left_1x, la_4x, _ab), g_blocks in zip(
+                    batch, prepped, g_blocks_list
+                ):
+                    assert req_gain is not None and req_look is not None
+                    fin_futs.append(
+                        (
+                            start,
+                            end,
+                            pool.submit(
+                                _finish_limit_chunk_4x,
+                                up,
+                                req_gain,
+                                req_look,
+                                g_blocks,
+                                trim_left_1x,
+                                end - start,
+                                la_4x,
+                            ),
+                        )
+                    )
+                for start, end, fut in fin_futs:
+                    out[:, start:end] = fut.result()
 
     # Exact post-check ceiling enforcement against downsampling Gibbs overshoot
     post_tp = measure_true_peak_2xn_dbtp(out, oversample=4)
     if post_tp > ceiling_dbtp:
-        trim_lin = 10.0 ** ((float(ceiling_dbtp) - 0.02 - post_tp) / 20.0)
+        trim_db = float(ceiling_dbtp) - 0.02 - post_tp
+        trim_lin = 10.0 ** (trim_db / 20.0)
         for start in range(0, n_samples, _CHUNK_SAMPLES):
             end = min(n_samples, start + _CHUNK_SAMPLES)
             out[:, start:end] = (out[:, start:end].astype(np.float64) * trim_lin).astype(np.float32)
+        post_tp = float(post_tp + trim_db)
 
-    return out
+    return out, post_tp
+
+
+def true_peak_limit(
+    audio: np.ndarray,
+    sr: int = SAMPLE_RATE,
+    ceiling_dbtp: float = -1.0,
+    *,
+    lookahead_ms: float = 2.0,
+    release_ms: float = 80.0,
+    safety_offset_db: float = 0.15,
+    gain_db: float = 0.0,
+) -> np.ndarray:
+    """Apply chunked 4x oversampled lookahead True Peak limiting on `(2, N)` `float32`."""
+    limited, _ = _true_peak_limit_with_tp(
+        audio,
+        sr=sr,
+        ceiling_dbtp=ceiling_dbtp,
+        lookahead_ms=lookahead_ms,
+        release_ms=release_ms,
+        safety_offset_db=safety_offset_db,
+        gain_db=gain_db,
+    )
+    return limited
 
 
 def _step_lufs_drive(
@@ -559,21 +770,20 @@ def master_audio(
 
     best_candidate: np.ndarray | None = None
     best_lufs = tonal_lufs
-    best_tp = measure_true_peak_2xn_dbtp(tonal, oversample=4)
+    best_tp = pre_tp
     best_drive = drive_db
     best_err = float("inf")
     iters = 0
 
     for it in range(1, 11):
         iters = it
-        candidate = true_peak_limit(
+        candidate, post_tp = _true_peak_limit_with_tp(
             tonal,
             sr=sr,
             ceiling_dbtp=resolved_spec.true_peak_dbtp,
             gain_db=drive_db,
         )
         post_lufs = measure_lufs_2xn(candidate, sr)
-        post_tp = measure_true_peak_2xn_dbtp(candidate, oversample=4)
         abs_err = abs(post_lufs - resolved_spec.target_lufs)
 
         if best_candidate is None or (post_tp <= resolved_spec.true_peak_dbtp and abs_err < best_err):
@@ -652,8 +862,8 @@ def _measure_wav_lufs_and_tp_streaming(wav_path: Path) -> tuple[float, float]:
     if n_frames == 0:
         return -70.0, -120.0
 
-    # Up to 20 minutes stereo float32 is ~423 MB, fast for direct pyloudnorm + chunked TP
-    if n_frames <= sr * 60 * 20:
+    # Up to in-memory budget, direct pyloudnorm + parallel chunked TP is much faster
+    if n_frames <= _in_memory_max_frames(sr):
         data_nx2, _ = sf.read(str(wav_path), dtype="float32", always_2d=True)
         buf = data_nx2.T
         if buf.shape[0] == 1:
@@ -788,8 +998,8 @@ def master_wav_streaming(
     )
     out_wav.parent.mkdir(parents=True, exist_ok=True)
 
-    # For sets <= 20 minutes, delegate to exact in-memory path + atomic FLOAT write
-    if n_frames <= sr * 60 * 20:
+    # For sets within RAM budget, delegate to exact parallel in-memory path + atomic FLOAT write
+    if n_frames <= _in_memory_max_frames(sr):
         data_nx2, _ = sf.read(str(in_wav), dtype="float32", always_2d=True)
         buf = data_nx2.T
         if buf.shape[0] == 1:

@@ -94,13 +94,18 @@ export const SamplerBankWing: React.FC<Props> = ({
               type="button"
               onPointerDown={(e) => {
                 e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
                 onPressSampler(pad.key);
               }}
               onPointerUp={() => onReleaseSampler(pad.key)}
-              onPointerLeave={() => onReleaseSampler(pad.key)}
               onPointerCancel={() => onReleaseSampler(pad.key)}
+              onLostPointerCapture={() => onReleaseSampler(pad.key)}
               title={t('live.padHotkeyTitle', { label: pad.label, hotkey: pad.hotkey })}
-              className={`relative flex flex-col items-center justify-center rounded-xl border px-1.5 py-1.5 text-center transition-all duration-100 active:scale-95 ${
+              className={`touch-none relative flex flex-col items-center justify-center rounded-xl border px-1.5 py-1.5 text-center transition-all duration-100 active:scale-95 ${
                 pad.active
                   ? palette.lit
                   : pad.upcoming

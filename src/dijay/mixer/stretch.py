@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +49,16 @@ def _get_rubberband_bin() -> str:
             "rubberband CLI binary not found on PATH. Install librubberband / rubberband-cli."
         )
     return rb
+
+
+def _resolve_scratch_dir(scratch_dir: Path | None) -> str | None:
+    """Prefer explicit scratch_dir, else RAM-backed /dev/shm when writable on Linux."""
+    if scratch_dir is not None:
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        return str(scratch_dir)
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        return "/dev/shm"
+    return None
 
 
 def ensure_stereo_f32(audio: np.ndarray) -> np.ndarray:
@@ -316,15 +328,14 @@ def time_stretch_audio(
         return buf.copy()
 
     rb_bin = _get_rubberband_bin()
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
+    tmp_parent = _resolve_scratch_dir(scratch_dir)
 
     # rubberband CLI clamps output WAV samples to [-1.0, 1.0]; scale hot float32 down & restore
     peak_in = float(np.max(np.abs(buf)))
     headroom_scale = 0.8 / peak_in if peak_in > 0.95 else 1.0
     work_buf = (buf * np.float32(headroom_scale)).astype(np.float32) if headroom_scale != 1.0 else buf
 
-    with tempfile.TemporaryDirectory(dir=str(scratch_dir) if scratch_dir else None) as tmp_dir:
+    with tempfile.TemporaryDirectory(dir=tmp_parent) as tmp_dir:
         td = Path(tmp_dir)
         in_wav = td / "in_f32.wav"
         out_wav = td / "out_f32.wav"
@@ -373,14 +384,13 @@ def pitch_shift_f32(
         return buf.copy()
 
     rb_bin = _get_rubberband_bin()
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
+    tmp_parent = _resolve_scratch_dir(scratch_dir)
 
     peak_in = float(np.max(np.abs(buf)))
     headroom_scale = 0.8 / peak_in if peak_in > 0.95 else 1.0
     work_buf = (buf * np.float32(headroom_scale)).astype(np.float32) if headroom_scale != 1.0 else buf
 
-    with tempfile.TemporaryDirectory(dir=str(scratch_dir) if scratch_dir else None) as tmp_dir:
+    with tempfile.TemporaryDirectory(dir=tmp_parent) as tmp_dir:
         td = Path(tmp_dir)
         in_wav = td / "in_f32.wav"
         out_wav = td / "out_f32.wav"
@@ -469,14 +479,13 @@ def time_stretch_timemap(
 
     pairs = _sanitize_timemap_pairs(in_anchor_frames, out_anchor_frames, n_in, total_out_frames)
     rb_bin = _get_rubberband_bin()
-    if scratch_dir is not None:
-        scratch_dir.mkdir(parents=True, exist_ok=True)
+    tmp_parent = _resolve_scratch_dir(scratch_dir)
 
     peak_in = float(np.max(np.abs(buf)))
     headroom_scale = 0.8 / peak_in if peak_in > 0.95 else 1.0
     work_buf = (buf * np.float32(headroom_scale)).astype(np.float32) if headroom_scale != 1.0 else buf
 
-    with tempfile.TemporaryDirectory(dir=str(scratch_dir) if scratch_dir else None) as tmp_dir:
+    with tempfile.TemporaryDirectory(dir=tmp_parent) as tmp_dir:
         td = Path(tmp_dir)
         in_wav = td / "in_f32.wav"
         out_wav = td / "out_f32.wav"
@@ -654,14 +663,33 @@ def time_stretch_stems(
 
     expected_frames = target_frames if target_frames is not None else max(1, int(round(n_in / rate)))
     out: dict[str, np.ndarray] = {}
-    for k, buf in validated.items():
-        if abs(rate - 1.0) < 1e-7:
-            stretched = buf.copy()
-        else:
-            stretched = time_stretch_audio(
-                buf, sr=sr, rate=rate, fine=fine, scratch_dir=scratch_dir
-            )
+    if abs(rate - 1.0) < 1e-7:
+        for k, buf in validated.items():
+            out[k] = _align_length(buf.copy(), expected_frames, sr=sr, fade_tail=fade_tail)
+        return out
+
+    items = list(validated.items())
+    if len(items) == 1:
+        k, buf = items[0]
+        stretched = time_stretch_audio(buf, sr=sr, rate=rate, fine=fine, scratch_dir=scratch_dir)
         out[k] = _align_length(stretched, expected_frames, sr=sr, fade_tail=fade_tail)
+        return out
+
+    max_workers = min(len(items), max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {
+            k: pool.submit(
+                time_stretch_audio,
+                buf,
+                sr=sr,
+                rate=rate,
+                fine=fine,
+                scratch_dir=scratch_dir,
+            )
+            for k, buf in items
+        }
+        for k, fut in futures.items():
+            out[k] = _align_length(fut.result(), expected_frames, sr=sr, fade_tail=fade_tail)
     return out
 
 
@@ -755,7 +783,9 @@ def ramp_bpm_stems(
             scratch_dir=scratch_dir,
         )
     else:
-        for k, buf in validated.items():
+        items = list(validated.items())
+        if len(items) == 1:
+            k, buf = items[0]
             out[k] = time_stretch_timemap(
                 buf,
                 in_anchor_frames=in_anchors,
@@ -767,6 +797,26 @@ def ramp_bpm_stems(
                 fade_tail=fade_tail,
                 scratch_dir=scratch_dir,
             )
+        else:
+            max_workers = min(len(items), max(1, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    k: pool.submit(
+                        time_stretch_timemap,
+                        buf,
+                        in_anchor_frames=in_anchors,
+                        out_anchor_frames=out_anchors,
+                        total_out_frames=total_out_frames,
+                        sr=sr,
+                        fine=True,
+                        centre_focus=True,
+                        fade_tail=fade_tail,
+                        scratch_dir=scratch_dir,
+                    )
+                    for k, buf in items
+                }
+                for k, fut in futures.items():
+                    out[k] = fut.result()
 
     return out, warnings, out_beats_sec
 

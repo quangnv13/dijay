@@ -1,7 +1,7 @@
 import React from 'react';
 import { ListMusic, Sparkles } from 'lucide-react';
 import { useI18n } from '../../i18n';
-import type { ExtendedFxRuntime, FxPadKey, LiveDeckState } from '../../live/choreography';
+import type { ExtendedFxKey, ExtendedFxRuntime, FxPadKey, LiveDeckState } from '../../live/choreography';
 import type { LiveTimelineTrack } from '../../types/dijay';
 
 interface Props {
@@ -9,6 +9,8 @@ interface Props {
   timeline: LiveTimelineTrack[];
   onPressPad: (key: FxPadKey) => void;
   onReleasePad: (key: FxPadKey) => void;
+  onPressExtFx?: (key: ExtendedFxKey) => void;
+  onReleaseExtFx?: (key: ExtendedFxKey) => void;
   onJumpToTrack: (sec: number) => void;
 }
 
@@ -48,6 +50,8 @@ export const ProFxQueueWing: React.FC<Props> = ({
   timeline,
   onPressPad,
   onReleasePad,
+  onPressExtFx,
+  onReleaseExtFx,
   onJumpToTrack,
 }) => {
   const { t } = useI18n();
@@ -75,14 +79,30 @@ export const ProFxQueueWing: React.FC<Props> = ({
               <button
                 key={unit.key}
                 type="button"
+                title={t('live.padHotkeyTitle', { label: unit.shortLabel, hotkey: unit.hotkey })}
                 onPointerDown={(e) => {
                   e.preventDefault();
-                  onPressPad(unit.padKey);
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                  if (onPressExtFx) onPressExtFx(unit.key);
+                  else onPressPad(unit.padKey);
                 }}
-                onPointerUp={() => onReleasePad(unit.padKey)}
-                onPointerLeave={() => onReleasePad(unit.padKey)}
-                onPointerCancel={() => onReleasePad(unit.padKey)}
-                className={`relative flex flex-col items-start justify-between rounded-lg border px-2 py-1.5 text-left transition-all active:scale-95 ${
+                onPointerUp={() => {
+                  if (onReleaseExtFx) onReleaseExtFx(unit.key);
+                  else onReleasePad(unit.padKey);
+                }}
+                onPointerCancel={() => {
+                  if (onReleaseExtFx) onReleaseExtFx(unit.key);
+                  else onReleasePad(unit.padKey);
+                }}
+                onLostPointerCapture={() => {
+                  if (onReleaseExtFx) onReleaseExtFx(unit.key);
+                  else onReleasePad(unit.padKey);
+                }}
+                className={`touch-none relative flex flex-col items-start justify-between rounded-lg border px-2 py-1.5 text-left transition-all active:scale-95 ${
                   unit.active
                     ? palette.lit
                     : unit.upcoming
@@ -92,15 +112,18 @@ export const ProFxQueueWing: React.FC<Props> = ({
               >
                 <div className="flex w-full items-center justify-between gap-1">
                   <span className="font-mono text-[7px] font-bold opacity-60">{unit.group}</span>
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      unit.active
-                        ? 'bg-white shadow-[0_0_6px_#fff]'
-                        : unit.upcoming
-                        ? 'bg-amber-400'
-                        : 'bg-zinc-700'
-                    }`}
-                  />
+                  <div className="flex items-center gap-1">
+                    <span className="font-mono text-[8px] font-black opacity-65">{unit.hotkey}</span>
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        unit.active
+                          ? 'bg-white shadow-[0_0_6px_#fff]'
+                          : unit.upcoming
+                          ? 'bg-amber-400'
+                          : 'bg-zinc-700'
+                      }`}
+                    />
+                  </div>
                 </div>
                 <span className="mt-0.5 truncate w-full text-[9px] font-black tracking-wider">
                   {unit.shortLabel}

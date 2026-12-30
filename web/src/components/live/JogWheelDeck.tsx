@@ -1,14 +1,30 @@
 import React, { useEffect, useRef } from 'react';
-import { Disc3, Pause, Play } from 'lucide-react';
+import { Disc3, Pause, Play, RotateCcw, RotateCw, Square } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import type { DeckRuntimeState } from '../../live/choreography';
 import type { AudioMetrics } from './AudioVisualizerCanvas';
+
+export interface DeckPlatterControl {
+  spinDir: -1 | 0 | 1;
+  stopped: boolean;
+}
+
+export interface DeckHotkeys {
+  backspin: string;
+  stop: string;
+  spinFwd: string;
+}
 
 interface Props {
   deckState: DeckRuntimeState;
   isPlaying: boolean;
   metricsRef: React.MutableRefObject<AudioMetrics>;
   onTogglePlay: () => void;
+  platterControl?: DeckPlatterControl;
+  hotkeys?: DeckHotkeys;
+  onSpinStart?: (dir: -1 | 1) => void;
+  onSpinEnd?: () => void;
+  onToggleStop?: () => void;
 }
 
 function formatClock(sec: number): string {
@@ -23,6 +39,11 @@ export const JogWheelDeck: React.FC<Props> = ({
   isPlaying,
   metricsRef,
   onTogglePlay,
+  platterControl,
+  hotkeys,
+  onSpinStart,
+  onSpinEnd,
+  onToggleStop,
 }) => {
   const { t } = useI18n();
   const rotorRef = useRef<HTMLDivElement | null>(null);
@@ -30,6 +51,8 @@ export const JogWheelDeck: React.FC<Props> = ({
   const speedRef = useRef<number>(deckState.platterSpeed);
   const onAirRef = useRef<boolean>(deckState.isOnAir);
   const levelWeightRef = useRef<number>(deckState.levelWeight);
+  const spinDirRef = useRef<-1 | 0 | 1>(platterControl?.spinDir ?? 0);
+  const stoppedRef = useRef<boolean>(platterControl?.stopped ?? false);
 
   useEffect(() => {
     speedRef.current = deckState.platterSpeed;
@@ -37,10 +60,16 @@ export const JogWheelDeck: React.FC<Props> = ({
     levelWeightRef.current = deckState.levelWeight;
   }, [deckState.platterSpeed, deckState.isOnAir, deckState.levelWeight]);
 
-  // Smooth 60fps platter rotation & bass-reactive LED ring
+  useEffect(() => {
+    spinDirRef.current = platterControl?.spinDir ?? 0;
+    stoppedRef.current = platterControl?.stopped ?? false;
+  }, [platterControl?.spinDir, platterControl?.stopped]);
+
+  // Smooth 60fps platter rotation with turntable inertia & bass-reactive LED ring
   useEffect(() => {
     let rafId = 0;
     let angle = deckState.deck === 'A' ? 0 : 120;
+    let currentSpeed = speedRef.current;
     let lastTs = performance.now();
 
     const tick = (now: number) => {
@@ -48,17 +77,37 @@ export const JogWheelDeck: React.FC<Props> = ({
       const dt = Math.min(0.05, (now - lastTs) / 1000);
       lastTs = now;
 
+      const targetSpeed =
+        spinDirRef.current === -1
+          ? -3.4
+          : spinDirRef.current === 1
+          ? 2.6
+          : stoppedRef.current
+          ? 0
+          : speedRef.current;
+      // Snappy inertia for spin/backspin, smooth vinyl brake decay when stopped
+      const accelRate =
+        spinDirRef.current !== 0 ? 18 : stoppedRef.current ? 5.5 : 8.5;
+      const alpha = 1 - Math.exp(-accelRate * dt);
+      currentSpeed += (targetSpeed - currentSpeed) * alpha;
+      if (Math.abs(currentSpeed) < 0.005 && targetSpeed === 0) currentSpeed = 0;
+
       // 33.33 RPM = 200 deg/sec
-      angle = (angle + dt * 200 * speedRef.current) % 360;
+      angle = (angle + dt * 200 * currentSpeed) % 360;
       if (rotorRef.current) {
         rotorRef.current.style.transform = `rotate(${angle.toFixed(2)}deg)`;
       }
 
       if (haloRef.current) {
         const bass = metricsRef.current.bass;
-        const glowStrength = onAirRef.current
-          ? 0.35 + bass * 0.65 * Math.max(0.35, levelWeightRef.current)
-          : 0.12;
+        const glowStrength =
+          spinDirRef.current !== 0
+            ? 0.92
+            : stoppedRef.current
+            ? 0.18
+            : onAirRef.current
+            ? 0.35 + bass * 0.65 * Math.max(0.35, levelWeightRef.current)
+            : 0.12;
         haloRef.current.style.opacity = glowStrength.toFixed(2);
       }
     };
@@ -73,15 +122,29 @@ export const JogWheelDeck: React.FC<Props> = ({
   const accentRing = isA
     ? 'shadow-[0_0_45px_rgba(34,211,238,0.45)] border-cyan-400/80'
     : 'shadow-[0_0_45px_rgba(232,121,249,0.45)] border-fuchsia-400/80';
+  const spinDir = platterControl?.spinDir ?? 0;
+  const isManualStopped = platterControl?.stopped ?? false;
+  const displayStatus =
+    spinDir === -1
+      ? 'BACKSPIN'
+      : spinDir === 1
+      ? 'SPIN FWD'
+      : isManualStopped
+      ? 'VINYL BRAKE'
+      : deckState.status;
   const statusPillClass =
-    deckState.status === 'ON AIR'
+    displayStatus === 'ON AIR'
       ? isA
         ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50'
         : 'bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/50'
-      : deckState.status === 'MIXING'
+      : displayStatus === 'MIXING'
       ? 'bg-amber-500/25 text-amber-200 border-amber-400/60 animate-pulse'
-      : deckState.status === 'VINYL BRAKE' || deckState.status === 'BACKSPIN'
+      : displayStatus === 'VINYL BRAKE' || displayStatus === 'BACKSPIN'
       ? 'bg-rose-500/30 text-rose-200 border-rose-400/70 animate-pulse'
+      : displayStatus === 'SPIN FWD'
+      ? isA
+        ? 'bg-cyan-500/30 text-cyan-100 border-cyan-300/80 animate-pulse'
+        : 'bg-fuchsia-500/30 text-fuchsia-100 border-fuchsia-300/80 animate-pulse'
       : 'bg-zinc-800/80 text-zinc-400 border-zinc-700';
 
   const trackTitle = deckState.track?.title || t('live.noTrackLoaded');
@@ -123,7 +186,7 @@ export const JogWheelDeck: React.FC<Props> = ({
         <span
           className={`shrink-0 rounded-md border px-2 py-0.5 text-[10px] font-black tracking-wider ${statusPillClass}`}
         >
-          {deckState.status}
+          {displayStatus}
         </span>
       </div>
 
@@ -209,7 +272,7 @@ export const JogWheelDeck: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             {/* Tactile CUE button */}
             <div
               className={`flex h-9 w-9 items-center justify-center rounded-full border-2 text-[9px] font-black tracking-wider ${
@@ -238,6 +301,75 @@ export const JogWheelDeck: React.FC<Props> = ({
                 <Play className="h-3.5 w-3.5 fill-current ml-0.5" />
               )}
             </button>
+
+            {/* Quick Spin / Stop (Vinyl Brake) buttons with keyboard hotkey caps */}
+            {hotkeys && (
+              <div className="ml-1 flex items-center gap-1">
+                <button
+                  type="button"
+                  title={t('live.deckBackspinTitle', { deck: deckState.deck, key: hotkeys.backspin })}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                    onSpinStart?.(-1);
+                  }}
+                  onPointerUp={() => onSpinEnd?.()}
+                  onPointerCancel={() => onSpinEnd?.()}
+                  onLostPointerCapture={() => onSpinEnd?.()}
+                  className={`touch-none flex h-8 flex-col items-center justify-center rounded-lg border px-1.5 font-mono transition ${
+                    spinDir === -1
+                      ? 'border-orange-400 bg-orange-500/30 text-orange-100 shadow-[0_0_10px_rgba(251,146,60,0.65)]'
+                      : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-orange-500/50 hover:text-orange-200'
+                  }`}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span className="text-[7px] font-black leading-none mt-0.5">{hotkeys.backspin}</span>
+                </button>
+                <button
+                  type="button"
+                  title={t('live.deckStopTitle', { deck: deckState.deck, key: hotkeys.stop })}
+                  onClick={() => onToggleStop?.()}
+                  className={`flex h-8 flex-col items-center justify-center rounded-lg border px-1.5 font-mono transition ${
+                    isManualStopped
+                      ? 'border-rose-400 bg-rose-500/30 text-rose-100 shadow-[0_0_10px_rgba(251,113,133,0.65)]'
+                      : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-rose-500/50 hover:text-rose-200'
+                  }`}
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span className="text-[7px] font-black leading-none mt-0.5">{hotkeys.stop}</span>
+                </button>
+                <button
+                  type="button"
+                  title={t('live.deckSpinFwdTitle', { deck: deckState.deck, key: hotkeys.spinFwd })}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                    onSpinStart?.(1);
+                  }}
+                  onPointerUp={() => onSpinEnd?.()}
+                  onPointerCancel={() => onSpinEnd?.()}
+                  onLostPointerCapture={() => onSpinEnd?.()}
+                  className={`touch-none flex h-8 flex-col items-center justify-center rounded-lg border px-1.5 font-mono transition ${
+                    spinDir === 1
+                      ? isA
+                        ? 'border-cyan-400 bg-cyan-500/30 text-cyan-100 shadow-[0_0_10px_rgba(34,211,238,0.65)]'
+                        : 'border-fuchsia-400 bg-fuchsia-500/30 text-fuchsia-100 shadow-[0_0_10px_rgba(232,121,249,0.65)]'
+                      : 'border-zinc-800 bg-zinc-900/90 text-zinc-400 hover:border-cyan-500/50 hover:text-cyan-200'
+                  }`}
+                >
+                  <RotateCw className="h-3 w-3" />
+                  <span className="text-[7px] font-black leading-none mt-0.5">{hotkeys.spinFwd}</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="text-right font-mono text-[10px] text-zinc-500">

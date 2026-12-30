@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import type { LiveDeckState } from '../../live/choreography';
 
-export type VisualizerMode = 'nebula' | 'spectrum' | 'vortex';
+export type VisualizerMode = 'eq' | 'nebula' | 'spectrum' | 'vortex';
 
 export interface AudioMetrics {
   bass: number; // 0..1 (smoothed for deck UI)
@@ -15,6 +15,15 @@ export interface AudioMetrics {
   instantKick?: number; // 1.0 on exact kick onset frame, else 0
 }
 
+export interface StageLookaheadVisual {
+  active: boolean;
+  bass: number;
+  mid: number;
+  high: number;
+  kickSeq: number; // increments on each exact pre-analyzed kick onset
+  bins: number[]; // 64 bins 0..255
+}
+
 interface Props {
   analyser: AnalyserNode | null;
   mode: VisualizerMode;
@@ -23,6 +32,7 @@ interface Props {
   metricsRef: React.MutableRefObject<AudioMetrics>;
   burstSignalRef: React.MutableRefObject<number>;
   stageFftRef?: React.MutableRefObject<number[]>;
+  lookaheadRef?: React.MutableRefObject<StageLookaheadVisual | null>;
 }
 
 interface Particle {
@@ -59,6 +69,7 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
   metricsRef,
   burstSignalRef,
   stageFftRef,
+  lookaheadRef,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const modeRef = useRef<VisualizerMode>(mode);
@@ -95,12 +106,21 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
     const shockwaves: Shockwave[] = [];
     let prevBass = 0;
     let lastBurstSeen = burstSignalRef.current;
+    let lastLookaheadKickSeq = lookaheadRef?.current?.kickSeq ?? 0;
     let smoothBass = 0;
     let smoothMid = 0;
     let smoothHigh = 0;
     let smoothRms = 0;
     let kickFlash = 0;
     let phase = 0;
+    let lastDrawTs = performance.now();
+
+    // Classic Pro-Audio Vertical EQ bar state (56 bars left-to-right + gravity peak-hold caps)
+    const EQ_BARS = 56;
+    const eqLevels = new Float32Array(EQ_BARS);
+    const eqPeaks = new Float32Array(EQ_BARS);
+    const eqPeakHold = new Float32Array(EQ_BARS);
+    const eqPeakVel = new Float32Array(EQ_BARS);
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -119,6 +139,9 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
 
     const draw = () => {
       rafId = window.requestAnimationFrame(draw);
+      const nowTs = performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (nowTs - lastDrawTs) / 1000));
+      lastDrawTs = nowTs;
 
       const w = canvas.width;
       const h = canvas.height;
@@ -190,26 +213,83 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
         freqData.fill(0);
       }
 
-      smoothBass = smoothBass * 0.72 + rawBass * 0.28;
-      smoothMid = smoothMid * 0.78 + rawMid * 0.22;
-      smoothHigh = smoothHigh * 0.8 + rawHigh * 0.2;
-      smoothRms = smoothRms * 0.75 + rawRms * 0.25;
-
       const bassDelta = rawBass - prevBass;
       prevBass = rawBass;
-      let instantKick = 0;
-      if (bassDelta > 0.085 && rawBass > 0.44) {
-        instantKick = 1.0;
-        kickFlash = 1.0;
-        shockwaves.push({
-          radius: Math.min(w, h) * 0.08,
-          maxRadius: Math.max(w, h) * 0.58,
-          alpha: 0.75,
-          hue: st.activeTransition ? 305 : camelotToHue(st.deckA.isOnAir ? st.deckA.track?.camelot : st.deckB.track?.camelot),
-          lineWidth: 2.5 + rawBass * 3.5,
-        });
+      let instantKick = bassDelta > 0.085 && rawBass > 0.44 ? 1.0 : 0;
+
+      // Export 64-bin downsampled live FFT for Stage LED / Live Jam blending
+      if (stageFftRef) {
+        const out = stageFftRef.current;
+        if (out.length !== 64) {
+          stageFftRef.current = new Array<number>(64).fill(0);
+        }
+        const dst = stageFftRef.current;
+        const maxSpan = Math.max(64, Math.floor(freqData.length * 0.48));
+        for (let i = 0; i < 64; i++) {
+          const binIdx = Math.min(
+            freqData.length - 1,
+            Math.floor(Math.pow(i / 64, 1.45) * maxSpan) + 1,
+          );
+          dst[i] = freqData[binIdx] || 0;
+        }
       }
-      kickFlash *= 0.86;
+
+      // Shared Pre-Analyzed Lookahead Sync: lock LiveDeck visualizer 1:1 with Stage LED
+      const la = lookaheadRef?.current;
+      const useLookahead = Boolean(la && la.active && playingRef.current);
+
+      if (useLookahead && la) {
+        // 0ms fast attack + silky release matching Stage LED renderers
+        smoothBass += (la.bass - smoothBass) * (la.bass > smoothBass ? 0.78 : 0.18);
+        smoothMid += (la.mid - smoothMid) * (la.mid > smoothMid ? 0.62 : 0.16);
+        smoothHigh += (la.high - smoothHigh) * (la.high > smoothHigh ? 0.62 : 0.16);
+        const laRms = Math.min(1, la.bass * 0.5 + la.mid * 0.35 + la.high * 0.15);
+        smoothRms += (laRms - smoothRms) * 0.25;
+
+        if (la.kickSeq !== lastLookaheadKickSeq) {
+          lastLookaheadKickSeq = la.kickSeq;
+          kickFlash = 1.0;
+          shockwaves.push({
+            radius: Math.min(w, h) * 0.08,
+            maxRadius: Math.max(w, h) * 0.62,
+            alpha: 0.88,
+            hue: st.activeTransition
+              ? 305
+              : camelotToHue(st.deckA.isOnAir ? st.deckA.track?.camelot : st.deckB.track?.camelot),
+            lineWidth: 3.5 + la.bass * 4.0,
+          });
+        }
+        kickFlash *= 0.85;
+
+        // Map lookahead 64-bin spectrum into freqData so Nebula/Spectrum/Vortex bars stay in exact sync
+        if (la.bins.length === 64) {
+          const maxSpan = Math.max(64, Math.floor(freqData.length * 0.48));
+          for (let i = 0; i < maxSpan; i++) {
+            const norm = i / maxSpan;
+            const srcIdx = Math.min(63, Math.floor(Math.pow(norm, 1 / 1.45) * 64));
+            freqData[i + 1] = la.bins[srcIdx] || 0;
+          }
+        }
+      } else {
+        smoothBass += (rawBass - smoothBass) * (rawBass > smoothBass ? 0.72 : 0.2);
+        smoothMid = smoothMid * 0.78 + rawMid * 0.22;
+        smoothHigh = smoothHigh * 0.8 + rawHigh * 0.2;
+        smoothRms = smoothRms * 0.75 + rawRms * 0.25;
+
+        if (instantKick > 0.5) {
+          kickFlash = 1.0;
+          shockwaves.push({
+            radius: Math.min(w, h) * 0.08,
+            maxRadius: Math.max(w, h) * 0.58,
+            alpha: 0.75,
+            hue: st.activeTransition
+              ? 305
+              : camelotToHue(st.deckA.isOnAir ? st.deckA.track?.camelot : st.deckB.track?.camelot),
+            lineWidth: 2.5 + rawBass * 3.5,
+          });
+        }
+        kickFlash *= 0.86;
+      }
 
       // Manual FX pad visual burst
       if (burstSignalRef.current !== lastBurstSeen) {
@@ -237,23 +317,6 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
         instantKick,
       };
 
-      // Export 64-bin downsampled FFT for real-time Stage LED sync
-      if (stageFftRef) {
-        const out = stageFftRef.current;
-        if (out.length !== 64) {
-          stageFftRef.current = new Array<number>(64).fill(0);
-        }
-        const dst = stageFftRef.current;
-        const maxSpan = Math.max(64, Math.floor(freqData.length * 0.48));
-        for (let i = 0; i < 64; i++) {
-          const binIdx = Math.min(
-            freqData.length - 1,
-            Math.floor(Math.pow(i / 64, 1.45) * maxSpan) + 1,
-          );
-          dst[i] = freqData[binIdx] || 0;
-        }
-      }
-
       phase += 0.016 + smoothBass * 0.05 + st.transitionMoodIntensity * 0.03;
 
       const activeCamelot = st.deckA.levelWeight >= st.deckB.levelWeight
@@ -262,8 +325,121 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
       const baseHue = camelotToHue(activeCamelot);
       const accentHue = st.activeTransition ? 312 : (baseHue + 125) % 360;
 
-      // Trail clear for silky neon glow
-      ctx.fillStyle = modeRef.current === 'vortex' ? 'rgba(6, 7, 13, 0.24)' : 'rgba(7, 8, 14, 0.34)';
+      const activeMode = modeRef.current;
+
+      // Clean Classic Pro-Audio Vertical Bar EQ (Left -> Right, Gravity Peak-Hold Caps, zero clutter)
+      if (activeMode === 'eq') {
+        ctx.fillStyle = '#06070d';
+        ctx.fillRect(0, 0, w, h);
+
+        const padX = Math.max(10, Math.round(w * 0.014));
+        const padTop = Math.max(10, Math.round(h * 0.1));
+        const padBot = Math.max(8, Math.round(h * 0.06));
+        const usableW = Math.max(1, w - padX * 2);
+        const usableH = Math.max(1, h - padTop - padBot);
+        const baseY = h - padBot;
+
+        // Subtle horizontal dB reference lines
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+        ctx.lineWidth = 1;
+        for (let g = 1; g <= 4; g++) {
+          const gy = Math.round(padTop + (usableH * g) / 5) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(padX, gy);
+          ctx.lineTo(w - padX, gy);
+          ctx.stroke();
+        }
+
+        const slotW = usableW / EQ_BARS;
+        const barW = Math.max(2, slotW * 0.72);
+        const xOffset = (slotW - barW) * 0.5;
+        const segStep = Math.max(4, Math.round(usableH / 26));
+        const segH = Math.max(2, segStep - Math.max(1, Math.round(segStep * 0.28)));
+        const peakCapH = Math.max(2.5, segH);
+
+        const frameScale = dt * 60;
+        const riseRate = 1 - Math.pow(0.32, frameScale);
+        const fallRate = 1 - Math.pow(0.84, frameScale);
+
+        // Shared vertical LED meter gradient (bottom emerald/cyan -> upper amber -> top red)
+        const barGrad = ctx.createLinearGradient(0, baseY, 0, padTop);
+        barGrad.addColorStop(0.0, '#06b6d4');
+        barGrad.addColorStop(0.45, '#10b981');
+        barGrad.addColorStop(0.76, '#f59e0b');
+        barGrad.addColorStop(0.95, '#f43f5e');
+
+        const maxSpan = Math.max(64, Math.floor(freqData.length * 0.46));
+
+        for (let i = 0; i < EQ_BARS; i++) {
+          let targetVal = 0;
+          if (playingRef.current) {
+            if (useLookahead && la && la.bins.length === 64) {
+              const binPos = (i / (EQ_BARS - 1)) * 62;
+              const b0 = Math.floor(binPos);
+              const b1 = Math.min(63, b0 + 1);
+              const frac = binPos - b0;
+              targetVal = ((la.bins[b0] || 0) * (1 - frac) + (la.bins[b1] || 0) * frac) / 255;
+            } else {
+              const binIdx = Math.min(
+                freqData.length - 1,
+                Math.floor(Math.pow(i / EQ_BARS, 1.45) * maxSpan) + 1,
+              );
+              targetVal = (freqData[binIdx] || 0) / 255;
+            }
+            targetVal = Math.max(0, Math.min(1, targetVal));
+          }
+
+          // Fast snappy rise, smooth natural fall
+          const cur = eqLevels[i];
+          const nextLvl = cur + (targetVal - cur) * (targetVal > cur ? riseRate : fallRate);
+          eqLevels[i] = nextLvl;
+
+          // Classic gravity peak-hold cap physics
+          if (nextLvl >= eqPeaks[i]) {
+            eqPeaks[i] = nextLvl;
+            eqPeakHold[i] = 0.2; // hold 200ms at peak
+            eqPeakVel[i] = 0;
+          } else {
+            if (eqPeakHold[i] > 0) {
+              eqPeakHold[i] = Math.max(0, eqPeakHold[i] - dt);
+            } else {
+              eqPeakVel[i] += 1.65 * dt; // smooth gravity acceleration
+              eqPeaks[i] = Math.max(nextLvl, eqPeaks[i] - eqPeakVel[i] * dt);
+            }
+          }
+
+          const bx = padX + i * slotW + xOffset;
+          const barH = nextLvl * usableH;
+
+          // Draw segmented LED bar from bottom up
+          if (barH > 1.5) {
+            ctx.fillStyle = barGrad;
+            for (let y = baseY - segH; y >= baseY - barH; y -= segStep) {
+              const drawY = Math.max(padTop, y);
+              const drawH = Math.min(segH, baseY - drawY);
+              if (drawH > 0.5) {
+                ctx.fillRect(bx, drawY, barW, drawH);
+              }
+            }
+          }
+
+          // Draw falling peak-hold cap
+          if (eqPeaks[i] > 0.015) {
+            const peakY = Math.max(padTop, baseY - eqPeaks[i] * usableH - peakCapH);
+            ctx.fillStyle =
+              eqPeaks[i] > 0.84 ? '#fb7185' : eqPeaks[i] > 0.65 ? '#fde047' : '#e4e4e7';
+            ctx.fillRect(bx, peakY, barW, peakCapH);
+          }
+        }
+
+        // Subtle baseline floor
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+        ctx.fillRect(padX, baseY + 1, usableW, 1);
+        return;
+      }
+
+      // Trail clear for silky neon glow (other artistic modes)
+      ctx.fillStyle = activeMode === 'vortex' ? 'rgba(6, 7, 13, 0.24)' : 'rgba(7, 8, 14, 0.34)';
       ctx.fillRect(0, 0, w, h);
 
       // Ambient radial club backdrop
@@ -321,8 +497,6 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
         ctx.lineWidth = sw.lineWidth;
         ctx.stroke();
       }
-
-      const activeMode = modeRef.current;
 
       if (activeMode === 'nebula') {
         // Mirrored glowing horizon spectrum + dual neon ribbons
@@ -437,7 +611,7 @@ export const AudioVisualizerCanvas: React.FC<Props> = ({
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [analyser, deckStateRef, metricsRef, burstSignalRef, stageFftRef]);
+  }, [analyser, deckStateRef, metricsRef, burstSignalRef, stageFftRef, lookaheadRef]);
 
   return (
     <canvas
