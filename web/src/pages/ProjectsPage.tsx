@@ -17,6 +17,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { ArchiveExportModal } from '../components/ArchiveExportModal';
+import { ArchiveImportModal } from '../components/ArchiveImportModal';
 import { LanguageSwitcher, useI18n } from '../i18n';
 import { formatDateTime } from '../i18n/translations';
 import type { ProjectSummary } from '../types/dijay';
@@ -36,6 +37,7 @@ interface Props {
   importProgress: ImportProgressState | null;
   onCreateProject: (name: string) => Promise<void>;
   onImportArchive: (file: File) => Promise<void>;
+  onProjectImported: (projectName: string) => Promise<void>;
   onDeleteProject: (slug: string) => Promise<void>;
   onSelectStudio: (slug: string) => void;
   onSelectLive: (slug: string) => void;
@@ -60,6 +62,7 @@ export const ProjectsPage: React.FC<Props> = ({
   importProgress,
   onCreateProject,
   onImportArchive,
+  onProjectImported,
   onDeleteProject,
   onSelectStudio,
   onSelectLive,
@@ -68,6 +71,7 @@ export const ProjectsPage: React.FC<Props> = ({
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
   const [exportProjectName, setExportProjectName] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -159,7 +163,7 @@ export const ProjectsPage: React.FC<Props> = ({
             <button
               type="button"
               disabled={importing}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => setShowImportModal(true)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-900/90 px-3.5 py-2 text-sm font-semibold text-zinc-200 transition hover:border-cyan-500/60 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Upload className="h-4 w-4 text-cyan-400" />
@@ -391,6 +395,14 @@ export const ProjectsPage: React.FC<Props> = ({
           </div>
         )}
       </main>
+
+      {showImportModal && (
+        <ArchiveImportModal
+          onClose={() => setShowImportModal(false)}
+          onImported={onProjectImported}
+          onFallbackBrowserUpload={() => fileInputRef.current?.click()}
+        />
+      )}
 
       {exportProjectName && (
         <ArchiveExportModal

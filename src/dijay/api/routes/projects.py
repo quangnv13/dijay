@@ -29,10 +29,13 @@ from dijay.archive import (
     ArchiveConflictError,
     ArchiveError,
     ArchiveMode,
+    NativePickerUnavailableError,
     estimate_archive_sizes,
     export_project_archive,
     format_bytes,
     import_project_archive,
+    normalize_local_archive_path,
+    pick_archive_file_native,
 )
 from dijay.config import ProjectPaths
 from dijay.models import ProjectState, load_project, save_project
@@ -44,6 +47,13 @@ _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 
 class CreateProjectRequest(BaseModel):
     project_name: str = Field(..., min_length=1, max_length=120)
+
+
+class ImportLocalArchiveRequest(BaseModel):
+    archive_path: str = Field(..., min_length=1)
+    project_name: str | None = None
+    overwrite: bool = False
+    auto_rename: bool = True
 
 
 def _cleanup_temp_dir(path: Path) -> None:
@@ -154,6 +164,144 @@ async def import_project(
         "import": result.model_dump(mode="json"),
         "project": _summarize_project(imported_paths, imported_state),
     }
+
+
+def _resolve_local_zip_path(raw_path: str) -> Path:
+    archive_path = normalize_local_archive_path(raw_path)
+    if not archive_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Archive file not found: {archive_path}")
+    if archive_path.suffix.lower() != ".zip":
+        raise HTTPException(
+            status_code=400,
+            detail="Archive file must be a .zip (or .dijay.zip) file.",
+        )
+    return archive_path
+
+
+@router.post("/archive/pick-local")
+def pick_local_archive() -> dict[str, Any]:
+    """Open a native OS file picker (Windows/macOS/Linux) and return the chosen .zip path."""
+    try:
+        chosen = pick_archive_file_native()
+    except NativePickerUnavailableError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open file picker: {exc}") from exc
+
+    if chosen is None:
+        return {"cancelled": True, "path": None, "file_name": None, "size_bytes": None}
+
+    resolved = chosen.expanduser()
+    size_bytes: int | None = None
+    try:
+        if resolved.is_file():
+            size_bytes = resolved.stat().st_size
+    except OSError:
+        size_bytes = None
+    return {
+        "cancelled": False,
+        "path": str(resolved),
+        "file_name": resolved.name,
+        "size_bytes": size_bytes,
+    }
+
+
+@router.post("/import-local", status_code=status.HTTP_201_CREATED)
+def import_local_project(
+    request: Request,
+    body: ImportLocalArchiveRequest,
+) -> dict[str, Any]:
+    """Extract a local .zip / .dijay.zip archive directly from disk without uploading or copying."""
+    cfg = get_api_settings(request)
+    try:
+        archive_path = _resolve_local_zip_path(body.archive_path)
+    except ArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cleaned_target: str | None = None
+    if body.project_name is not None and body.project_name.strip():
+        cleaned_target = validate_safe_segment(body.project_name.strip(), label="project_name")
+
+    try:
+        result = import_project_archive(
+            archive_path,
+            cfg.projects_dir,
+            target_project_name=cleaned_target,
+            overwrite=body.overwrite,
+            auto_rename=body.auto_rename,
+        )
+    except ArchiveConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    imported_paths = ProjectPaths(root=Path(result.root))
+    imported_state = load_project(imported_paths.project_json)
+    return {
+        "import": result.model_dump(mode="json"),
+        "project": _summarize_project(imported_paths, imported_state),
+    }
+
+
+@router.post("/import-local/jobs", status_code=status.HTTP_202_ACCEPTED)
+def start_local_import_job(
+    request: Request,
+    body: ImportLocalArchiveRequest,
+) -> dict[str, Any]:
+    """Start a background job to extract a local .dijay.zip directly from disk with WS progress."""
+    cfg = get_api_settings(request)
+    try:
+        archive_path = _resolve_local_zip_path(body.archive_path)
+    except ArchiveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cleaned_target: str | None = None
+    if body.project_name is not None and body.project_name.strip():
+        cleaned_target = validate_safe_segment(body.project_name.strip(), label="project_name")
+
+    job_label = cleaned_target or archive_path.stem.replace(".dijay", "") or "import"
+    job_manager: JobManager = request.app.state.job_manager
+
+    def _run_import(emit_progress) -> dict[str, Any]:
+        emit_progress(0.0, "preparing", f"Inspecting {archive_path.name}...")
+
+        def _on_progress(
+            done_files: int,
+            total_files: int,
+            done_bytes: int,
+            total_bytes: int,
+            cur_rel: str,
+        ) -> None:
+            if total_bytes > 0:
+                pct = min(99.0, (done_bytes / total_bytes) * 100.0)
+            elif total_files > 0:
+                pct = min(99.0, (done_files / total_files) * 100.0)
+            else:
+                pct = 99.0
+            msg = (
+                f"{done_files}/{total_files} files • "
+                f"{format_bytes(done_bytes)} / {format_bytes(total_bytes)} • {cur_rel}"
+            )
+            emit_progress(round(pct, 1), "extracting", msg)
+
+        result = import_project_archive(
+            archive_path,
+            cfg.projects_dir,
+            target_project_name=cleaned_target,
+            overwrite=body.overwrite,
+            auto_rename=body.auto_rename,
+            progress_callback=_on_progress,
+        )
+        emit_progress(99.5, "finalizing", f"Finalizing {result.project_name}...")
+        imported_paths = ProjectPaths(root=Path(result.root))
+        imported_state = load_project(imported_paths.project_json)
+        return {
+            "import": result.model_dump(mode="json"),
+            "project": _summarize_project(imported_paths, imported_state),
+        }
+
+    job = job_manager.submit(job_label, "import", _run_import)
+    return job.to_summary()
 
 
 @router.get("/{project_name}/archive/estimate")

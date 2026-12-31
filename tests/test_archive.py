@@ -323,3 +323,135 @@ def test_cli_export_and_import_commands(tmp_path: Path) -> None:
     assert restored_pj.is_file()
     data = json.loads(restored_pj.read_text(encoding="utf-8"))
     assert data["project_name"] == "cli_restored"
+
+
+def test_normalize_local_archive_path_and_import_progress(tmp_path: Path) -> None:
+    from dijay.archive import normalize_local_archive_path
+
+    src_projects = tmp_path / "src_projects"
+    dst_projects = tmp_path / "dst_projects"
+    paths = _build_sample_project(src_projects, "prog_set")
+    archive = tmp_path / "prog_set.dijay.zip"
+    export_project_archive(paths.root, archive, mode="lite")
+
+    assert normalize_local_archive_path(f'  "{archive}"  ') == archive
+    assert normalize_local_archive_path(f"'{archive}'") == archive
+    with pytest.raises(ArchiveError):
+        normalize_local_archive_path("   ")
+
+    events: list[tuple[int, int, int, int, str]] = []
+    res = import_project_archive(
+        archive,
+        dst_projects,
+        progress_callback=lambda df, tf, db, tb, rel: events.append((df, tf, db, tb, rel)),
+    )
+    assert res.project_name == "prog_set"
+    assert events
+    assert events[-1][0] == events[-1][1]
+    assert events[-1][2] == events[-1][3]
+
+
+def test_api_local_import_and_job_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import dijay.api.routes.projects as projects_route
+    from dijay.archive import NativePickerUnavailableError
+
+    projects_dir = tmp_path / "projects"
+    _build_sample_project(projects_dir, "local_src")
+    archive = tmp_path / "local_src_lite.dijay.zip"
+    export_project_archive(projects_dir / "local_src", archive, mode="lite")
+
+    app = create_app(open_browser=False, projects_dir=projects_dir)
+    with TestClient(app) as client:
+        # Mocked native picker: success, cancel, unavailable
+        monkeypatch.setattr(projects_route, "pick_archive_file_native", lambda: archive)
+        pick_ok = client.post("/api/projects/archive/pick-local")
+        assert pick_ok.status_code == 200
+        pick_data = pick_ok.json()
+        assert pick_data["cancelled"] is False
+        assert pick_data["path"] == str(archive)
+        assert pick_data["file_name"] == archive.name
+        assert pick_data["size_bytes"] == archive.stat().st_size
+
+        monkeypatch.setattr(projects_route, "pick_archive_file_native", lambda: None)
+        pick_cancel = client.post("/api/projects/archive/pick-local")
+        assert pick_cancel.status_code == 200
+        assert pick_cancel.json()["cancelled"] is True
+
+        def _raise_unavail() -> None:
+            raise NativePickerUnavailableError("headless")
+
+        monkeypatch.setattr(projects_route, "pick_archive_file_native", _raise_unavail)
+        pick_unavail = client.post("/api/projects/archive/pick-local")
+        assert pick_unavail.status_code == 501
+
+        # Missing file / non-zip errors
+        assert (
+            client.post("/api/projects/import-local", json={"archive_path": str(tmp_path / "nope.zip")}).status_code
+            == 404
+        )
+        txt_file = tmp_path / "not_zip.txt"
+        txt_file.write_text("hi", encoding="utf-8")
+        assert (
+            client.post("/api/projects/import-local", json={"archive_path": str(txt_file)}).status_code
+            == 400
+        )
+
+        # Sync local import with surrounding quotes (Windows "Copy as path" style)
+        sync_resp = client.post(
+            "/api/projects/import-local",
+            json={"archive_path": f'"{archive}"', "auto_rename": True},
+        )
+        assert sync_resp.status_code == 201
+        sync_payload = sync_resp.json()
+        assert sync_payload["import"]["project_name"] == "local_src_2"
+        assert sync_payload["project"]["project_name"] == "local_src_2"
+
+        # Async local import job with WebSocket progress
+        job_resp = client.post(
+            "/api/projects/import-local/jobs",
+            json={"archive_path": str(archive), "project_name": "local_job_set"},
+        )
+        assert job_resp.status_code == 202
+        job_data = job_resp.json()
+        with client.websocket_connect(job_data["ws_url"]) as ws:
+            events = []
+            while True:
+                ev = ws.receive_json()
+                events.append(ev)
+                if ev.get("status") in {"completed", "failed"}:
+                    break
+        assert events[-1]["status"] == "completed"
+        assert events[-1]["result"]["import"]["project_name"] == "local_job_set"
+        assert (projects_dir / "local_job_set" / "project.json").is_file()
+
+
+def test_pick_archive_file_native_cross_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    import dijay.archive as archive_mod
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="/tmp/demo.dijay.zip\n", stderr="")
+
+    monkeypatch.setattr(archive_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(archive_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    # macOS (osascript)
+    monkeypatch.setattr(archive_mod.platform, "system", lambda: "Darwin")
+    assert archive_mod.pick_archive_file_native() == Path("/tmp/demo.dijay.zip")
+    assert calls[-1][0] == "osascript"
+
+    # Windows (PowerShell OpenFileDialog)
+    monkeypatch.setattr(archive_mod.platform, "system", lambda: "Windows")
+    assert archive_mod.pick_archive_file_native() == Path("/tmp/demo.dijay.zip")
+    assert "powershell" in calls[-1][0]
+    assert "-STA" in calls[-1]
+    assert "OpenFileDialog" in calls[-1][-1]
+
+    # Linux (zenity)
+    monkeypatch.setattr(archive_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("DISPLAY", ":0")
+    assert archive_mod.pick_archive_file_native() == Path("/tmp/demo.dijay.zip")
+    assert calls[-1][0] == "zenity"

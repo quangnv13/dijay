@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
+import subprocess
 import tempfile
 import time
 import zipfile
@@ -65,6 +67,10 @@ class ArchiveError(ValueError):
 
 class ArchiveConflictError(ArchiveError):
     """Raised when importing into an existing project name without overwrite=True."""
+
+
+class NativePickerUnavailableError(RuntimeError):
+    """Raised when no native OS file dialog tool is available in this environment."""
 
 
 class ArchiveManifest(BaseModel):
@@ -461,6 +467,7 @@ def import_project_archive(
     target_project_name: str | None = None,
     overwrite: bool = False,
     auto_rename: bool = False,
+    progress_callback: Callable[[int, int, int, int, str], None] | None = None,
 ) -> ArchiveImportResult:
     """Safely inspect and extract a dijay project `.zip` archive into `projects_dir`.
 
@@ -556,28 +563,60 @@ def import_project_archive(
 
         # Extract into a staging directory inside projects_dir so failures never leave partial data
         staging_dir = Path(tempfile.mkdtemp(dir=str(projects_dir), prefix=".dijay_import_"))
+        extract_entries: list[tuple[zipfile.ZipInfo, Path]] = []
+        for info, rel in valid_entries:
+            if strip_prefix is not None:
+                if not rel.parts or rel.parts[0] != strip_prefix:
+                    continue
+                sub_parts = rel.parts[1:]
+                if not sub_parts:
+                    continue
+                target_rel = Path(*sub_parts)
+            else:
+                target_rel = rel
+            extract_entries.append((info, target_rel))
+
+        total_files = len(extract_entries)
+        total_extract_bytes = sum(max(0, info.file_size) for info, _target_rel in extract_entries)
         files_extracted = 0
         extracted_bytes = 0
-        try:
-            for info, rel in valid_entries:
-                if strip_prefix is not None:
-                    if not rel.parts or rel.parts[0] != strip_prefix:
-                        continue
-                    sub_parts = rel.parts[1:]
-                    if not sub_parts:
-                        continue
-                    target_rel = Path(*sub_parts)
-                else:
-                    target_rel = rel
+        last_emit_ts = 0.0
+        chunk_size = 4 * 1024 * 1024  # 4 MiB chunks for smooth progress on large WAVs
 
+        def _emit(done_files_count: int, cur_rel: str, *, force: bool = False) -> None:
+            if progress_callback is None:
+                return
+            nonlocal last_emit_ts
+            now = time.monotonic()
+            if force or (now - last_emit_ts) >= 0.12:
+                last_emit_ts = now
+                progress_callback(
+                    done_files_count,
+                    total_files,
+                    extracted_bytes,
+                    total_extract_bytes,
+                    cur_rel,
+                )
+
+        try:
+            if extract_entries:
+                _emit(0, extract_entries[0][1].as_posix(), force=True)
+            for idx, (info, target_rel) in enumerate(extract_entries):
+                rel_posix = target_rel.as_posix()
                 out_path = (staging_dir / target_rel).resolve()
                 if not out_path.is_relative_to(staging_dir):
                     raise ArchiveError(f"Zip-Slip attempt blocked: {info.filename!r}")
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, mode="r") as src, out_path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    while True:
+                        buf = src.read(chunk_size)
+                        if not buf:
+                            break
+                        dst.write(buf)
+                        extracted_bytes += len(buf)
+                        _emit(idx, rel_posix)
                 files_extracted += 1
-                extracted_bytes += out_path.stat().st_size
+                _emit(files_extracted, rel_posix, force=(files_extracted == total_files))
 
             staging_paths = ProjectPaths(root=staging_dir)
             if not staging_paths.project_json.is_file():
@@ -612,6 +651,145 @@ def import_project_archive(
         overwrote=overwrote,
         root=str(dest_root),
     )
+
+
+def normalize_local_archive_path(raw_path: str) -> Path:
+    """Clean a user-provided local archive path (strips surrounding quotes on Windows/macOS/Linux)."""
+    cleaned = raw_path.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        raise ArchiveError("Archive path cannot be empty.")
+    return Path(cleaned).expanduser()
+
+
+def pick_archive_file_native(
+    *,
+    prompt: str = "Select a dijay project archive (.dijay.zip)",
+) -> Path | None:
+    """Open a native OS file picker dialog on Windows, macOS, or Linux.
+
+    Returns the chosen `Path`, or `None` if the user cancelled.
+    Raises `NativePickerUnavailableError` if no GUI dialog helper is available.
+    """
+    system = platform.system()
+
+    if system == "Darwin":
+        if not shutil.which("osascript"):
+            raise NativePickerUnavailableError("osascript is not available on this macOS system.")
+        safe_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'POSIX path of (choose file of type {{"zip"}} with prompt "{safe_prompt}")'
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or "").lower()
+            if "user canceled" in err or "-128" in err:
+                return None
+            raise NativePickerUnavailableError((proc.stderr or "Failed to open macOS file dialog.").strip())
+        chosen = proc.stdout.strip()
+        return Path(chosen) if chosen else None
+
+    if system == "Windows":
+        ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps_exe:
+            raise NativePickerUnavailableError("PowerShell is not available to open the file dialog.")
+        safe_title = prompt.replace("'", "''")
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+            f"$dlg.Title = '{safe_title}'; "
+            "$dlg.Filter = 'dijay Archive (*.zip)|*.zip|All files (*.*)|*.*'; "
+            "$dlg.Multiselect = $false; "
+            "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) "
+            "{ [Console]::Out.Write($dlg.FileName) }"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-STA", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            creationflags=creationflags,
+        )
+        if proc.returncode != 0:
+            raise NativePickerUnavailableError(
+                (proc.stderr or "Failed to open Windows file dialog.").strip()
+            )
+        chosen = proc.stdout.strip()
+        return Path(chosen) if chosen else None
+
+    # Linux / BSD
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise NativePickerUnavailableError(
+            "No graphical display detected. Please paste the archive path directly."
+        )
+
+    if shutil.which("zenity"):
+        proc = subprocess.run(
+            [
+                "zenity",
+                "--file-selection",
+                f"--title={prompt}",
+                "--file-filter=dijay Archive (*.zip) | *.zip *.ZIP",
+                "--file-filter=All files | *",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            chosen = proc.stdout.strip()
+            return Path(chosen) if chosen else None
+        if proc.returncode == 1:
+            return None
+
+    if shutil.which("kdialog"):
+        proc = subprocess.run(
+            [
+                "kdialog",
+                "--getopenfilename",
+                str(Path.home()),
+                "*.zip|dijay Archive (*.zip)",
+                "--title",
+                prompt,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            chosen = proc.stdout.strip()
+            return Path(chosen) if chosen else None
+        if proc.returncode == 1:
+            return None
+
+    # Fallback: tkinter filedialog if installed
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        chosen = filedialog.askopenfilename(
+            title=prompt,
+            filetypes=[("dijay Archive", "*.zip"), ("All files", "*.*")],
+        )
+        root.destroy()
+        return Path(chosen) if chosen else None
+    except Exception as exc:
+        raise NativePickerUnavailableError(
+            "No native file dialog available (install zenity/kdialog or paste the archive path directly)."
+        ) from exc
 
 
 def format_bytes(num_bytes: int) -> str:

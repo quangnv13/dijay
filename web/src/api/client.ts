@@ -99,6 +99,32 @@ export function deleteProject(projectName: string): Promise<{ deleted: boolean; 
   });
 }
 
+export interface PickLocalArchiveResponse {
+  cancelled: boolean;
+  path: string | null;
+  file_name: string | null;
+  size_bytes: number | null;
+}
+
+export function pickLocalArchive(): Promise<PickLocalArchiveResponse> {
+  return requestJson('/api/projects/archive/pick-local', {
+    method: 'POST',
+  });
+}
+
+export function startLocalArchiveImportJob(payload: {
+  archive_path: string;
+  project_name?: string;
+  overwrite?: boolean;
+  auto_rename?: boolean;
+}): Promise<JobSummary> {
+  return requestJson('/api/projects/import-local/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
 export function importProjectArchive(
   file: File,
   opts?: {

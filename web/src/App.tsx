@@ -194,6 +194,11 @@ export default function App() {
         importProgress={importProgress}
         onCreateProject={handleCreateProjectByName}
         onImportArchive={handleImportArchive}
+        onProjectImported={async (projectName) => {
+          await refreshProjects();
+          setActiveTab('import');
+          navigate({ page: 'studio', slug: projectName });
+        }}
         onDeleteProject={handleDeleteProject}
         onSelectStudio={(slug) => {
           setActiveTab('import');
